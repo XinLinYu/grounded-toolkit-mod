@@ -138,6 +138,8 @@ struct RuntimeStatus {
     std::string difficulty = "未知";            ///< 当前存档难度显示名
     float livePlayerDamage = 1.0f;             ///< 游戏内实时生效的玩家伤害倍率
     float liveEnemyDamage = 1.0f;              ///< 游戏内实时生效的怪物伤害倍率
+    float basePlayerDamage = 1.0f;             ///< 当前难度的玩家伤害原版基准倍率
+    float baseEnemyDamage = 1.0f;              ///< 当前难度的怪物伤害原版基准倍率
     bool liveKeepInventoryOnDeath = false;     ///< 游戏内实时生效的死亡背包保留状态
     bool liveNoDeathDurabilityPenalty = false; ///< 游戏内实时生效的死亡耐久惩罚免除状态
     int uncollectedMilkMolars = 0;

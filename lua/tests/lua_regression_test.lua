@@ -37,6 +37,10 @@
       - L31: pollConfig() 历史损坏 trackedIds 自动清洗防回归（保留正常追踪项、过滤 Userdata 指针项）
       - L32: 反作弊与植被地址缓存有界 TTL + 512 上限淘汰校验（不误拦复用地址、不破坏近距防刷）
       - L33: scaleHaulingLootPre / restoreHaulingLootPost 关闭搬运开关时的纯 Lua 零 UObject 早退校验
+      - L34: 蓝图 CDO 跨 5 次读档/退回主菜单零复利（根治 17.16x Bug）与全部 7 个字段无损还原校验
+      - L35: 暂停菜单在线切换难度（中等 ↔ 简易 ↔ 哇哦）自动还原旧 CDO 并按新难度原版基准相对缩放
+      - L36: 联机客机房主权威收口（严禁覆写本地伤害/秒建/死亡 CDO，仅同步免费制作与解锁配方并离图还原）
+      - L37: UE4SS 热重载（Ctrl+R）同进程会话快照保护（CDO 游戏模式 + GlobalItemData 堆叠双免疫）与重启作废重采
 ]]
 
 -- ============================================================
@@ -336,7 +340,7 @@ local function buildWorld(opts)
     world.isHost = (opts.isHost ~= false)
     world.customModeCalls = 0
 
-    local gms = makeUObject("SurvivalGameModeSettings", "ActiveGameModeSettings", {
+    local gms = opts.gms or makeUObject("SurvivalGameModeSettings", "ActiveGameModeSettings", {
         GameDifficulty = opts.difficulty or 1,
         PlayerDamageMultiplier = opts.basePlayerDmg or 1.0,
         EnemyDamageMultiplier = opts.baseEnemyDmg or 1.0,
@@ -403,26 +407,30 @@ local function buildWorld(opts)
         }),
     })
 
-    -- 构造用于回归校验原有核心功能的 GlobalItemData 与 LootComponent
-    local stackEntries = {
-        { tag = "Item.Stack.Resource", val = 10 },
-        { tag = "Item.Stack.Equipment", val = 1 }, -- 单件装备基础堆叠=1，必须受保护不被放大
-    }
-    world.globalItemData = makeUObject("GlobalItemData", "GlobalItemData", {
-        ItemStackBonusPerTier = 5,
-        MaxDropStackSize = 10,
-        _entries = stackEntries,
-        StackSizes = {
-            ForEach = function(_, cb)
-                for _, e in ipairs(stackEntries) do
-                    cb(
-                        { get = function() return { TagName = makeFName(e.tag) } end },
-                        { get = function() return e.val end, set = function(_, v) e.val = v end }
-                    )
-                end
-            end,
-        },
-    })
+    -- 构造用于回归校验原有核心功能的 GlobalItemData 与 LootComponent（支持复用持久化单例以模拟热重载）
+    if opts.globalItemData then
+        world.globalItemData = opts.globalItemData
+    else
+        local stackEntries = {
+            { tag = "Item.Stack.Resource", val = opts.baseResourceStack or 10 },
+            { tag = "Item.Stack.Equipment", val = 1 }, -- 单件装备基础堆叠=1，必须受保护不被放大
+        }
+        world.globalItemData = makeUObject("GlobalItemData", "GlobalItemData", {
+            ItemStackBonusPerTier = opts.baseStackBonus or 5,
+            MaxDropStackSize = opts.baseMaxDropStack or 10,
+            _entries = stackEntries,
+            StackSizes = {
+                ForEach = function(_, cb)
+                    for _, e in ipairs(stackEntries) do
+                        cb(
+                            { get = function() return { TagName = makeFName(e.tag) } end },
+                            { get = function() return e.val end, set = function(_, v) e.val = v end }
+                        )
+                    end
+                end,
+            },
+        })
+    end
 
     return gms, modeMgr, hostPawn, mateBPawn
 end
@@ -601,6 +609,8 @@ os.remove(modDataDir .. "\\actions.json")
 os.remove(modDataDir .. "\\status.json")
 os.remove(modDataDir .. "\\catalog.json")
 os.remove(modDataDir .. "\\map_live.json")
+os.remove(modDataDir .. "\\session.json")
+os.remove(modDataDir .. "\\runtime_baselines.json")
 
 -- 抑制 main.lua 控制台冗余输出（仅记录必要诊断）
 local origPrint = print
@@ -2832,12 +2842,327 @@ runCase("L33: scaleHaulingLootPre / restoreHaulingLootPost 关闭搬运开关时
     assertTrue(selfGetCalls >= 2, "开启状态下应正常读取 LootComponent UObject")
 end)
 
+runCase("L34: 蓝图 CDO 跨多次读档/退回主菜单零复利（根治 17.16x Bug）与全部 7 个字段无损还原", function()
+    -- 构造跨存档常驻内存的真实蓝图 CDO 模拟对象（与实机 Default__BP_NormalModeSettings_C 一致）
+    local normalCdo = makeUObject(
+        "BP_NormalModeSettings_C",
+        "BP_NormalModeSettings_C /Game/Blueprints/GameModes/BP_NormalModeSettings.Default__BP_NormalModeSettings_C",
+        {
+            GameDifficulty = 1,
+            PlayerDamageMultiplier = 1.0,
+            EnemyDamageMultiplier = 1.0,
+            bAutoCompleteBuildings = false,
+            bRecipesRequireIngredients = true,
+            bUnlockAllRecipes = false,
+            DeathBehavior = 0,
+            ItemDurabilityPenaltyOnDeathPercentage = 0.10,
+        }
+    )
+
+    -- 第 1 次进图：模拟原故障复现起点（5.0x 玩家伤害 + 0.90x 怪物伤害 + 全部 5 个布尔/死亡开关打开）
+    buildWorld({ worldTag = "T34_Reload1", isHost = true, gms = normalCdo })
+    writeJsonFile(modDataDir .. "\\config.json", {
+        damageEnabled = true, playerDamageMultiplier = 5.0, enemyDamageMultiplier = 0.9,
+        instantBuildEnabled = true, freeCraftEnabled = true, unlockAllRecipes = true,
+        keepInventoryOnDeath = true, noDeathDurabilityPenalty = true,
+    })
+    stepTick(1.0)
+    assertNear(normalCdo.PlayerDamageMultiplier, 5.0, 0.0001, "第 1 次进图玩家伤害应为 5.00x")
+    assertNear(normalCdo.EnemyDamageMultiplier, 0.9, 0.0001, "第 1 次进图怪物伤害应为 0.90x")
+    assertEq(normalCdo.bAutoCompleteBuildings, true, "第 1 次进图无材料秒建应生效")
+    assertEq(normalCdo.bRecipesRequireIngredients, false, "第 1 次进图免费制作应生效")
+    assertEq(normalCdo.bUnlockAllRecipes, true, "第 1 次进图解锁配方应生效")
+    assertEq(normalCdo.DeathBehavior, 1, "第 1 次进图死亡保留应生效")
+    assertNear(normalCdo.ItemDurabilityPenaltyOnDeathPercentage, 0.0, 0.0001, "第 1 次进图免除耐久惩罚应生效")
+
+    -- 退回主菜单：常驻 CDO 的全部 7 个字段必须立刻无损还原为原版基准，绝不残留串味
+    world.inWorld = false
+    stepTick(1.0)
+    assertNear(normalCdo.PlayerDamageMultiplier, 1.0, 0.0001, "退回主菜单时玩家伤害 CDO 必须立即还原 1.0")
+    assertNear(normalCdo.EnemyDamageMultiplier, 1.0, 0.0001, "退回主菜单时怪物伤害 CDO 必须立即还原 1.0")
+    assertEq(normalCdo.bAutoCompleteBuildings, false, "退回主菜单时无材料秒建 CDO 必须立即还原 false")
+    assertEq(normalCdo.bRecipesRequireIngredients, true, "退回主菜单时免费制作 CDO 必须立即还原 true")
+    assertEq(normalCdo.bUnlockAllRecipes, false, "退回主菜单时解锁配方 CDO 必须立即还原 false")
+    assertEq(normalCdo.DeathBehavior, 0, "退回主菜单时死亡保留 CDO 必须立即还原 0")
+    assertNear(normalCdo.ItemDurabilityPenaltyOnDeathPercentage, 0.10, 0.0001, "退回主菜单时死亡耐久惩罚 CDO 必须立即还原 0.10")
+
+    -- 第 2 次进图（2.62x / 1.00x）：必须以原始 1.0 基准计算，绝不能把上次 5.0/0.9 叠乘成 13.10/0.90
+    buildWorld({ worldTag = "T34_Reload2", isHost = true, gms = normalCdo })
+    writeJsonFile(modDataDir .. "\\config.json", {
+        damageEnabled = true, playerDamageMultiplier = 2.62, enemyDamageMultiplier = 1.0,
+        instantBuildEnabled = true, freeCraftEnabled = true, unlockAllRecipes = true,
+        keepInventoryOnDeath = true, noDeathDurabilityPenalty = true,
+    })
+    stepTick(1.0)
+    assertNear(normalCdo.PlayerDamageMultiplier, 2.62, 0.0001, "第 2 次进图玩家伤害必须精确为 2.62x（零复利）")
+    assertNear(normalCdo.EnemyDamageMultiplier, 1.0, 0.0001, "第 2 次进图怪物伤害必须精确为 1.00x（不被历史 0.90 污染）")
+
+    -- 第 3~4 次暂停菜单直接读档（不经过主菜单！连续更换世界句柄但复用同一常驻 CDO）
+    buildWorld({ worldTag = "T34_Reload3", isHost = true, gms = normalCdo })
+    stepTick(1.0)
+    assertNear(normalCdo.PlayerDamageMultiplier, 2.62, 0.0001, "第 3 次直接读档玩家伤害必须仍为 2.62x（杜绝 6.8644x/34.322x）")
+
+    buildWorld({ worldTag = "T34_Reload4", isHost = true, gms = normalCdo })
+    writeJsonFile(modDataDir .. "\\config.json", {
+        damageEnabled = true, playerDamageMultiplier = 0.5, enemyDamageMultiplier = 1.0,
+        instantBuildEnabled = true, freeCraftEnabled = true, unlockAllRecipes = true,
+        keepInventoryOnDeath = true, noDeathDurabilityPenalty = true,
+    })
+    stepTick(1.0)
+    assertNear(normalCdo.PlayerDamageMultiplier, 0.5, 0.0001, "第 4 次读档拉到 0.50x 时必须精确为 0.50x（彻底根治 17.161x！）")
+    assertNear(normalCdo.EnemyDamageMultiplier, 1.0, 0.0001, "第 4 次读档怪物伤害必须精确为 1.00x")
+    local st4 = readJsonFile(modDataDir .. "\\status.json")
+    assertNear(st4.basePlayerDamage, 1.0, 0.0001, "status.json 应正确回传玩家原版基准 1.00x")
+    assertNear(st4.livePlayerDamage, 0.5, 0.0001, "status.json 应正确回传玩家实时倍率 0.50x")
+    assertNear(st4.baseEnemyDamage, 1.0, 0.0001, "status.json 应正确回传怪物原版基准 1.00x")
+    assertNear(st4.liveEnemyDamage, 1.0, 0.0001, "status.json 应正确回传怪物实时倍率 1.00x")
+
+    -- 第 5 次读档后关闭全部开关：全部 7 个字段必须 100% 精确还原为原版基准（杜绝读档后开关粘滞失效）
+    buildWorld({ worldTag = "T34_Reload5", isHost = true, gms = normalCdo })
+    stepTick(1.0)
+    writeJsonFile(modDataDir .. "\\config.json", {
+        damageEnabled = false, playerDamageMultiplier = 0.5, enemyDamageMultiplier = 1.0,
+        instantBuildEnabled = false, freeCraftEnabled = false, unlockAllRecipes = false,
+        keepInventoryOnDeath = false, noDeathDurabilityPenalty = false,
+    })
+    stepTick(1.0)
+    assertNear(normalCdo.PlayerDamageMultiplier, 1.0, 0.0001, "多次读档后关闭伤害开关必须精确还原 1.0")
+    assertNear(normalCdo.EnemyDamageMultiplier, 1.0, 0.0001, "多次读档后关闭伤害开关怪物倍率必须精确还原 1.0")
+    assertEq(normalCdo.bAutoCompleteBuildings, false, "多次读档后关闭秒建开关必须精确还原 false")
+    assertEq(normalCdo.bRecipesRequireIngredients, true, "多次读档后关闭免费制作开关必须精确还原 true")
+    assertEq(normalCdo.bUnlockAllRecipes, false, "多次读档后关闭解锁配方开关必须精确还原 false")
+    assertEq(normalCdo.DeathBehavior, 0, "多次读档后关闭死亡保留开关必须精确还原 0")
+    assertNear(normalCdo.ItemDurabilityPenaltyOnDeathPercentage, 0.10, 0.0001, "多次读档后关闭耐久保护开关必须精确还原 0.10")
+end)
+
+runCase("L35: 暂停菜单在线切换难度（中等 ↔ 简易 ↔ 哇哦）自动还原旧 CDO 并按新难度原版基准相对缩放", function()
+    local medCdo = makeUObject(
+        "BP_NormalModeSettings_C",
+        "BP_NormalModeSettings_C /Game/Blueprints/GameModes/BP_NormalModeSettings.Default__BP_NormalModeSettings_C_L35",
+        { GameDifficulty = 1, PlayerDamageMultiplier = 1.0, EnemyDamageMultiplier = 1.0, bAutoCompleteBuildings = false, bRecipesRequireIngredients = true, bUnlockAllRecipes = false, DeathBehavior = 0, ItemDurabilityPenaltyOnDeathPercentage = 0.10 }
+    )
+    local mildCdo = makeUObject(
+        "BP_RelaxedModeSettings_C",
+        "BP_RelaxedModeSettings_C /Game/Blueprints/GameModes/BP_RelaxedModeSettings.Default__BP_RelaxedModeSettings_C_L35",
+        { GameDifficulty = 0, PlayerDamageMultiplier = 1.25, EnemyDamageMultiplier = 0.50, bAutoCompleteBuildings = false, bRecipesRequireIngredients = true, bUnlockAllRecipes = false, DeathBehavior = 0, ItemDurabilityPenaltyOnDeathPercentage = 0.05 }
+    )
+    local hardCdo = makeUObject(
+        "BP_HardModeSettings_C",
+        "BP_HardModeSettings_C /Game/Blueprints/GameModes/BP_HardModeSettings.Default__BP_HardModeSettings_C_L35",
+        { GameDifficulty = 2, PlayerDamageMultiplier = 0.75, EnemyDamageMultiplier = 1.50, bAutoCompleteBuildings = false, bRecipesRequireIngredients = true, bUnlockAllRecipes = false, DeathBehavior = 0, ItemDurabilityPenaltyOnDeathPercentage = 0.25 }
+    )
+
+    buildWorld({ worldTag = "T35_DiffSwitch", isHost = true, gms = medCdo })
+    writeJsonFile(modDataDir .. "\\config.json", {
+        damageEnabled = true, playerDamageMultiplier = 2.0, enemyDamageMultiplier = 1.0,
+        instantBuildEnabled = true, freeCraftEnabled = false, unlockAllRecipes = false,
+        keepInventoryOnDeath = false, noDeathDurabilityPenalty = false,
+    })
+    stepTick(1.0)
+    assertNear(medCdo.PlayerDamageMultiplier, 2.0, 0.0001, "中等难度 2.0x 应生效为 2.00x")
+    assertEq(medCdo.bAutoCompleteBuildings, true, "中等难度无材料秒建应生效")
+
+    -- 在线切到简易难度（Mild: 原版 1.25 / 0.50）
+    world.gs.SurvivalModeManagerComponent.GameModeSettings = mildCdo
+    stepTick(1.0)
+    assertNear(medCdo.PlayerDamageMultiplier, 1.0, 0.0001, "切难度后旧中等 CDO 必须立即还原原版 1.00x")
+    assertEq(medCdo.bAutoCompleteBuildings, false, "切难度后旧中等 CDO 秒建标志必须还原 false")
+    assertNear(mildCdo.PlayerDamageMultiplier, 2.50, 0.0001, "简易难度相对缩放应为 1.25 * 2.0 = 2.50x")
+    assertNear(mildCdo.EnemyDamageMultiplier, 0.50, 0.0001, "简易难度怪物倍率保持原版 0.50 * 1.0 = 0.50x")
+    local stMild = readJsonFile(modDataDir .. "\\status.json")
+    assertNear(stMild.basePlayerDamage, 1.25, 0.0001, "status.json 应回传简易玩家原版基准 1.25x")
+    assertNear(stMild.livePlayerDamage, 2.50, 0.0001, "status.json 应回传简易玩家实时倍率 2.50x")
+    assertNear(stMild.baseEnemyDamage, 0.50, 0.0001, "status.json 应回传简易怪物原版基准 0.50x")
+    assertNear(stMild.liveEnemyDamage, 0.50, 0.0001, "status.json 应回传简易怪物实时倍率 0.50x")
+
+    -- 再切到哇哦难度（Woah!: 原版 0.75 / 1.50）
+    world.gs.SurvivalModeManagerComponent.GameModeSettings = hardCdo
+    stepTick(1.0)
+    assertNear(mildCdo.PlayerDamageMultiplier, 1.25, 0.0001, "切到哇哦后旧简易 CDO 必须还原原版 1.25x")
+    assertNear(hardCdo.PlayerDamageMultiplier, 1.50, 0.0001, "哇哦难度相对缩放应为 0.75 * 2.0 = 1.50x")
+    assertNear(hardCdo.EnemyDamageMultiplier, 1.50, 0.0001, "哇哦难度怪物倍率保持原版 1.50 * 1.0 = 1.50x")
+end)
+
+runCase("L36: 联机客机房主权威收口（严禁写本地伤害/秒建/死亡 CDO，仅同步免费制作与解锁配方并离图还原）", function()
+    local clientCdo = makeUObject(
+        "BP_NormalModeSettings_C",
+        "BP_NormalModeSettings_C /Game/Blueprints/GameModes/BP_NormalModeSettings.Default__BP_NormalModeSettings_C_L36",
+        {
+            GameDifficulty = 1,
+            PlayerDamageMultiplier = 1.0,
+            EnemyDamageMultiplier = 1.0,
+            bAutoCompleteBuildings = false,
+            bRecipesRequireIngredients = true,
+            bUnlockAllRecipes = false,
+            DeathBehavior = 0,
+            ItemDurabilityPenaltyOnDeathPercentage = 0.10,
+        }
+    )
+    buildWorld({ worldTag = "T36_ClientAuthority", isHost = false, gms = clientCdo })
+    writeJsonFile(modDataDir .. "\\config.json", {
+        damageEnabled = true, playerDamageMultiplier = 5.0, enemyDamageMultiplier = 2.0,
+        instantBuildEnabled = true, freeCraftEnabled = true, unlockAllRecipes = true,
+        keepInventoryOnDeath = true, noDeathDurabilityPenalty = true,
+    })
+    stepTick(1.0)
+
+    -- 5 个房主权威字段在客机端必须丝毫不动
+    assertNear(clientCdo.PlayerDamageMultiplier, 1.0, 0.0001, "客机严禁覆写本地 PlayerDamageMultiplier")
+    assertNear(clientCdo.EnemyDamageMultiplier, 1.0, 0.0001, "客机严禁覆写本地 EnemyDamageMultiplier")
+    assertEq(clientCdo.bAutoCompleteBuildings, false, "客机严禁覆写本地 bAutoCompleteBuildings")
+    assertEq(clientCdo.DeathBehavior, 0, "客机严禁覆写本地 DeathBehavior")
+    assertNear(clientCdo.ItemDurabilityPenaltyOnDeathPercentage, 0.10, 0.0001, "客机严禁覆写本地死亡耐久惩罚")
+
+    -- 2 个客户端制作 UI 标志允许在客机同步生效，且离图时精确还原
+    assertEq(clientCdo.bRecipesRequireIngredients, false, "客机免费制作本地 UI 标志应正常生效")
+    assertEq(clientCdo.bUnlockAllRecipes, true, "客机解锁配方本地 UI 标志应正常生效")
+
+    world.inWorld = false
+    stepTick(1.0)
+    assertEq(clientCdo.bRecipesRequireIngredients, true, "客机退回主菜单时免费制作标志必须还原 true")
+    assertEq(clientCdo.bUnlockAllRecipes, false, "客机退回主菜单时解锁配方标志必须还原 false")
+end)
+
+runCase("L37: UE4SS 热重载（Ctrl+R）同进程会话基准快照双免疫（CDO 游戏模式 + GlobalItemData 堆叠）与重启自动作废", function()
+    -- 1. 模拟进程 A 启动（C++ 悬浮层写出 session.json）
+    os.remove(modDataDir .. "\\runtime_baselines.json")
+    writeJsonFile(modDataDir .. "\\session.json", { session = "s_test_proc_A", pid = 12345 })
+
+    local hotCdo = makeUObject(
+        "BP_RelaxedModeSettings_C",
+        "BP_RelaxedModeSettings_C /Game/Blueprints/GameModes/BP_RelaxedModeSettings.Default__BP_RelaxedModeSettings_C_L37",
+        {
+            GameDifficulty = 0,
+            PlayerDamageMultiplier = 1.25,
+            EnemyDamageMultiplier = 0.50,
+            bAutoCompleteBuildings = false,
+            bRecipesRequireIngredients = true,
+            bUnlockAllRecipes = false,
+            DeathBehavior = 0,
+            ItemDurabilityPenaltyOnDeathPercentage = 0.05,
+        }
+    )
+    local hotEntries = {
+        { tag = "Item.Stack.Resource", val = 10 },
+        { tag = "Item.Stack.Equipment", val = 1 },
+    }
+    local hotGid = makeUObject("GlobalItemData", "GlobalItemData", {
+        ItemStackBonusPerTier = 5,
+        MaxDropStackSize = 10,
+        _entries = hotEntries,
+        StackSizes = {
+            ForEach = function(_, cb)
+                for _, e in ipairs(hotEntries) do
+                    cb(
+                        { get = function() return { TagName = makeFName(e.tag) } end },
+                        { get = function() return e.val end, set = function(_, v) e.val = v end }
+                    )
+                end
+            end,
+        },
+    })
+
+    -- 首次加载 main.lua（进程 A 首次启动）
+    assert(loadfile(mainLuaPath))()
+    buildWorld({ worldTag = "T37_ProcA_Run1", isHost = true, gms = hotCdo, globalItemData = hotGid })
+    writeJsonFile(modDataDir .. "\\config.json", {
+        stackEnabled = true, stackMultiplier = 10,
+        damageEnabled = true, playerDamageMultiplier = 2.0, enemyDamageMultiplier = 1.5,
+        instantBuildEnabled = true, freeCraftEnabled = true, unlockAllRecipes = false,
+        keepInventoryOnDeath = true, noDeathDurabilityPenalty = true,
+    })
+    stepTick(1.0)
+    assertNear(hotCdo.PlayerDamageMultiplier, 2.50, 0.0001, "进程 A 首次生效玩家伤害应为 1.25 * 2.0 = 2.50x")
+    assertNear(hotCdo.EnemyDamageMultiplier, 0.75, 0.0001, "进程 A 首次生效怪物伤害应为 0.50 * 1.5 = 0.75x")
+    assertEq(hotEntries[1].val, 100, "进程 A 首次生效普通资源堆叠应为 10 * 10 = 100")
+    assertEq(hotGid.ItemStackBonusPerTier, 50, "进程 A 首次生效堆叠升级加成应为 50")
+    assertEq(hotGid.MaxDropStackSize, 100, "进程 A 首次生效最大掉落堆叠应为 100")
+
+    local snapA = readJsonFile(modDataDir .. "\\runtime_baselines.json")
+    assertTrue(snapA ~= nil and snapA.session == "s_test_proc_A", "必须落盘绑定当前进程 session 的基准快照")
+
+    -- 2. 模拟同进程 UE4SS Ctrl+R 热重载（Lua 内存全部清空，但 UE 内存中的 hotCdo 与 hotGid 仍保留着已放大的 2.50 / 0.75 / 100）
+    assert(loadfile(mainLuaPath))()
+    stepTick(1.0)
+    assertNear(hotCdo.PlayerDamageMultiplier, 2.50, 0.0001, "热重载后玩家伤害必须仍为 2.50x，绝不能二次叠乘成 5.00x")
+    assertNear(hotCdo.EnemyDamageMultiplier, 0.75, 0.0001, "热重载后怪物伤害必须仍为 0.75x，绝不能二次叠乘成 1.125x")
+    assertEq(hotEntries[1].val, 100, "热重载后普通资源堆叠必须仍为 100，绝不能二次叠乘成 1000")
+    assertEq(hotGid.ItemStackBonusPerTier, 50, "热重载后堆叠升级加成必须仍为 50")
+    assertEq(hotGid.MaxDropStackSize, 100, "热重载后最大掉落堆叠必须仍为 100")
+
+    -- 热重载后关闭全部开关：必须按会话快照中的首次原版基准精确还原！
+    writeJsonFile(modDataDir .. "\\config.json", {
+        stackEnabled = false, stackMultiplier = 10,
+        damageEnabled = false, playerDamageMultiplier = 2.0, enemyDamageMultiplier = 1.5,
+        instantBuildEnabled = false, freeCraftEnabled = false, unlockAllRecipes = false,
+        keepInventoryOnDeath = false, noDeathDurabilityPenalty = false,
+    })
+    stepTick(1.0)
+    assertNear(hotCdo.PlayerDamageMultiplier, 1.25, 0.0001, "热重载后关闭伤害调整必须还原首次原版 1.25x")
+    assertNear(hotCdo.EnemyDamageMultiplier, 0.50, 0.0001, "热重载后关闭伤害调整怪物必须还原首次原版 0.50x")
+    assertEq(hotCdo.bAutoCompleteBuildings, false, "热重载后关闭秒建必须还原 false")
+    assertEq(hotCdo.bRecipesRequireIngredients, true, "热重载后关闭免费制作必须还原 true")
+    assertEq(hotCdo.DeathBehavior, 0, "热重载后关闭死亡保留必须还原 0")
+    assertNear(hotCdo.ItemDurabilityPenaltyOnDeathPercentage, 0.05, 0.0001, "热重载后关闭耐久保护必须还原 0.05")
+    assertEq(hotEntries[1].val, 10, "热重载后关闭堆叠倍率必须还原原版 10")
+
+    -- 3. 模拟重启游戏进程 B（session.json 更新为 s_test_proc_B，且假设游戏官方更新后原版基准变为 1.30 / 0.60 / 堆叠 15）
+    writeJsonFile(modDataDir .. "\\session.json", { session = "s_test_proc_B", pid = 67890 })
+    local patchedCdo = makeUObject(
+        "BP_RelaxedModeSettings_C",
+        "BP_RelaxedModeSettings_C /Game/Blueprints/GameModes/BP_RelaxedModeSettings.Default__BP_RelaxedModeSettings_C_L37",
+        {
+            GameDifficulty = 0,
+            PlayerDamageMultiplier = 1.30,
+            EnemyDamageMultiplier = 0.60,
+            bAutoCompleteBuildings = false,
+            bRecipesRequireIngredients = true,
+            bUnlockAllRecipes = false,
+            DeathBehavior = 0,
+            ItemDurabilityPenaltyOnDeathPercentage = 0.05,
+        }
+    )
+    local patchedEntries = {
+        { tag = "Item.Stack.Resource", val = 15 },
+        { tag = "Item.Stack.Equipment", val = 1 },
+    }
+    local patchedGid = makeUObject("GlobalItemData", "GlobalItemData", {
+        ItemStackBonusPerTier = 6,
+        MaxDropStackSize = 15,
+        _entries = patchedEntries,
+        StackSizes = {
+            ForEach = function(_, cb)
+                for _, e in ipairs(patchedEntries) do
+                    cb(
+                        { get = function() return { TagName = makeFName(e.tag) } end },
+                        { get = function() return e.val end, set = function(_, v) e.val = v end }
+                    )
+                end
+            end,
+        },
+    })
+    assert(loadfile(mainLuaPath))()
+    buildWorld({ worldTag = "T37_ProcB_Run1", isHost = true, gms = patchedCdo, globalItemData = patchedGid })
+    writeJsonFile(modDataDir .. "\\config.json", {
+        stackEnabled = true, stackMultiplier = 4,
+        damageEnabled = true, playerDamageMultiplier = 2.0, enemyDamageMultiplier = 1.0,
+        instantBuildEnabled = false, freeCraftEnabled = false, unlockAllRecipes = false,
+        keepInventoryOnDeath = false, noDeathDurabilityPenalty = false,
+    })
+    stepTick(1.0)
+    assertNear(patchedCdo.PlayerDamageMultiplier, 2.60, 0.0001, "重启新进程后旧 session 快照必须自动作废，按新原版 1.30 * 2.0 = 2.60x 计算")
+    assertNear(patchedCdo.EnemyDamageMultiplier, 0.60, 0.0001, "重启新进程后怪物按新原版 0.60 * 1.0 = 0.60x 计算")
+    assertEq(patchedEntries[1].val, 60, "重启新进程后堆叠按新原版 15 * 4 = 60 计算")
+end)
+
 -- 清理本次测试在 lua/GroundedQoL/data 下产生的临时 JSON 文件
 os.remove(modDataDir .. "\\config.json")
 os.remove(modDataDir .. "\\actions.json")
 os.remove(modDataDir .. "\\status.json")
 os.remove(modDataDir .. "\\catalog.json")
 os.remove(modDataDir .. "\\map_live.json")
+os.remove(modDataDir .. "\\session.json")
+os.remove(modDataDir .. "\\runtime_baselines.json")
 os.execute('rmdir "' .. modDataDir .. '" >nul 2>&1')
 
 origPrint(string.format("\n=== ALL %d LUA REGRESSION CASES PASSED ===", passedCount))

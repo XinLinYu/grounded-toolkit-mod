@@ -215,6 +215,8 @@ static void WriteMockStatusData(const std::wstring& dataDir, bool isHost, bool l
         "  \"difficulty\": \"中等 (Medium)\",\n"
         "  \"livePlayerDamage\": 1.5,\n"
         "  \"liveEnemyDamage\": 1.0,\n"
+        "  \"basePlayerDamage\": 1.0,\n"
+        "  \"baseEnemyDamage\": 1.0,\n"
         "  \"liveKeepInventoryOnDeath\": %s,\n"
         "  \"liveNoDeathDurabilityPenalty\": %s,\n"
         "  \"uncollectedMilkMolars\": 40,\n"
@@ -262,6 +264,13 @@ static int RunDx12Test(const std::wstring& dllPath) {
     DeleteFileW((dataDir + L"\\actions.json").c_str());
     DeleteFileW((dataDir + L"\\status.json").c_str());
     DeleteFileW((dataDir + L"\\map_live.json").c_str());
+    DeleteFileW((dataDir + L"\\session.json").c_str());
+    // 预先写入一份模拟上一游戏进程遗留的过期基准快照，验证新进程启动时 DLL 必然自动清理
+    CreateDirectoryW(dataDir.c_str(), nullptr);
+    {
+        std::ofstream staleOfs(dataDir + L"\\runtime_baselines.json", std::ios::binary | std::ios::trunc);
+        staleOfs << "{\"session\":\"stale_previous_process\"}";
+    }
     std::printf("[TEST-DX12] Loading DLL...\n");
     HMODULE mod = LoadLibraryW(dllPath.c_str());
     if (!mod) {
@@ -295,6 +304,20 @@ static int RunDx12Test(const std::wstring& dllPath) {
             return 20;
         }
         std::printf("[TEST-DX12] Verified default config fields (death protection + imeCandidateMode=0)\n");
+
+        // 1b. 断言新进程启动自动生成 session.json（含当前 PID）并清理过期 runtime_baselines.json
+        std::string sessText = ReadTextFile(dataDir + L"\\session.json");
+        char pidNeedle[48];
+        std::snprintf(pidNeedle, sizeof(pidNeedle), "\"pid\":%lu", static_cast<unsigned long>(GetCurrentProcessId()));
+        if (sessText.find("\"session\"") == std::string::npos || sessText.find(pidNeedle) == std::string::npos) {
+            std::printf("[FAIL] session.json missing session/pid! Content:\n%s\n", sessText.c_str());
+            return 22;
+        }
+        if (GetFileAttributesW((dataDir + L"\\runtime_baselines.json").c_str()) != INVALID_FILE_ATTRIBUTES) {
+            std::printf("[FAIL] Stale runtime_baselines.json from previous process was NOT cleaned on DLL boot!\n");
+            return 23;
+        }
+        std::printf("[TEST-DX12] Verified session.json generation & stale runtime_baselines.json cleanup!\n");
     }
 
     WNDCLASSEXW wc{};
@@ -1102,6 +1125,8 @@ static int RunDx11Test(const std::wstring& dllPath) {
     DeleteFileW((dataDir + L"\\config.json").c_str());
     DeleteFileW((dataDir + L"\\status.json").c_str());
     DeleteFileW((dataDir + L"\\actions.json").c_str());
+    DeleteFileW((dataDir + L"\\session.json").c_str());
+    DeleteFileW((dataDir + L"\\runtime_baselines.json").c_str());
 
     // 正常释放并走自然进程退出（验证 DLL_PROCESS_DETACH + 永生单例退出路径返回码严格为 0，无 RtlEnterCriticalSection 闪退）
     if (swap) swap->Release();

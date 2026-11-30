@@ -37,6 +37,8 @@ local CATALOG_PATH = DATA_DIR .. "\\catalog.json"
 local MAP_LIVE_PATH = DATA_DIR .. "\\map_live.json"
 local STATUS_PATH = DATA_DIR .. "\\status.json"
 local ACTIONS_PATH = DATA_DIR .. "\\actions.json"
+local SESSION_PATH = DATA_DIR .. "\\session.json"
+local BASELINES_PATH = DATA_DIR .. "\\runtime_baselines.json"
 
 os.execute('mkdir "' .. DATA_DIR .. '" >nul 2>&1')
 
@@ -139,13 +141,21 @@ local lastHarvestConfigKey = ""
 -- ============================================================
 -- 3. 缓存状态与辅助工具
 -- ============================================================
--- 原版基准值缓存（用于关闭开关时精确还原原版难度设置，切换世界时会重置）
+-- 原版基准值缓存（见 ADR-0001）：
+--   - GlobalItemData 与内置难度 USurvivalGameModeSettings 均为随进程常驻内存的单例/蓝图 CDO，
+--     切存档或退回主菜单时引擎绝不会重置它们，因此其原版基准在进程内永不清空，并绑定进程 session 落盘以防 UE4SS 热重载复利；
+--   - 仅非 CDO 的每局临时实例（如自定义模式实例）在切世界或离图时清理，避免 GC 地址复用。
 local origStackSizes = {}
 local origStackBonusPerTier = nil
 local origMaxDropStackSize = nil
 local lastStackSummary = ""
 
-local origDamageMap = {}   -- key=USurvivalGameModeSettings 地址，保存伤害/免材/死亡行为等原版基准值
+local cdoGameModeBaselines = {}          -- key=CDO 稳定完整对象名，进程内永不清空（免疫跨读档复利）
+local transientGameModeBaselines = {}    -- key=非 CDO 实例完整对象名@地址，仅切世界/离图时清理
+local activeModifiedGameModeHandles = {} -- key=baselineKey -> { obj, isCdo, key, base, touchedHostFields, touchedClientFields }
+local baselineSessionId = nil            -- 当前游戏进程由常驻 C++ 悬浮层生成的唯一 session 标识
+local baselineSnapshotLoaded = false     -- 是否已完成本轮脚本生命周期内的会话基准快照水合
+local lastBaselineSnapshotJson = ""      -- 脏检查缓存，确保游玩稳态零无效写盘
 local harvestBoostHits = 0 -- 当次进图实时生效的采集入包/搬运倍率计数（彻底替代旧的全图 LootComponent 扫表）
 local spawnLootActiveDepth = {}       -- key=ULootComponent 地址 -> 当前并发调用深度（防 OnDeath->SpawnLoot 嵌套重复缩放）
 local spawnLootRestoreMap = {}        -- key=ULootComponent 地址 -> 原版 Count 恢复记录（仅搬运物瞬时缩放）
@@ -432,8 +442,104 @@ local function fallbackNodeZh(actorClsShort)
 end
 
 -- ============================================================
--- 4. 功能一：物品堆叠上限倍率（GlobalItemData.StackSizes）
+-- 4. 进程会话级原版基准快照 + 功能一：物品堆叠上限倍率（GlobalItemData.StackSizes）
 -- ============================================================
+
+--- 从 C++ 悬浮层启动时写入的 data/session.json 读取当前游戏进程唯一会话标识。
+local function readProcessSessionId()
+    local raw = readAllText(SESSION_PATH)
+    if not raw or raw == "" then return nil end
+    local ok, decoded = pcall(json.decode, raw)
+    if ok and type(decoded) == "table" and type(decoded.session) == "string" and decoded.session ~= "" then
+        return decoded.session
+    end
+    return nil
+end
+
+--- 将当前进程的 CDO 游戏模式原版基准与 GlobalItemData 堆叠原版基准原子写入会话快照（仅在首次采集新基准时触发）。
+-- 目的：防止不重启游戏触发 UE4SS 热重载（Ctrl+R）时，Lua 内存清空导致已改写的 CDO / GlobalItemData 被再次当成原版基准复利叠乘。
+local function saveRuntimeBaselineSnapshot()
+    if not baselineSessionId or baselineSessionId == "" then
+        baselineSessionId = readProcessSessionId()
+    end
+    if not baselineSessionId or baselineSessionId == "" then
+        return
+    end
+    local payload = {
+        session = baselineSessionId,
+        gameModeCdo = cdoGameModeBaselines,
+        stack = {
+            sizes = origStackSizes,
+            bonusPerTier = origStackBonusPerTier,
+            maxDropStackSize = origMaxDropStackSize,
+        },
+    }
+    local encoded = json.encode(payload)
+    if encoded ~= lastBaselineSnapshotJson then
+        lastBaselineSnapshotJson = encoded
+        writeAtomicText(BASELINES_PATH, encoded)
+    end
+end
+
+--- 在首次读取或写入任何常驻 UObject 基准前，按当前游戏进程 session 水合会话快照（重启进程后旧快照自动作废）。
+local function ensureBaselineSessionSynced()
+    if baselineSnapshotLoaded then return end
+    baselineSnapshotLoaded = true
+
+    local sid = readProcessSessionId()
+    if not sid then
+        return
+    end
+    baselineSessionId = sid
+
+    local raw = readAllText(BASELINES_PATH)
+    if not raw or raw == "" then
+        return
+    end
+    local ok, snap = pcall(json.decode, raw)
+    if not ok or type(snap) ~= "table" or snap.session ~= sid then
+        -- 进程已重启或快照损坏：丢弃过期缓存，重新从干净的 UE 对象采集原版基准
+        return
+    end
+
+    if type(snap.gameModeCdo) == "table" then
+        for k, v in pairs(snap.gameModeCdo) do
+            if type(k) == "string" and type(v) == "table" and cdoGameModeBaselines[k] == nil then
+                local pVal = tonumber(v.player)
+                local eVal = tonumber(v.enemy)
+                if pVal and pVal > 0 and eVal and eVal > 0 then
+                    cdoGameModeBaselines[k] = {
+                        player = pVal,
+                        enemy = eVal,
+                        autoComplete = (v.autoComplete == true),
+                        requireIngredients = (v.requireIngredients ~= false),
+                        unlockAll = (v.unlockAll == true),
+                        deathBehavior = tonumber(v.deathBehavior) or 0,
+                        deathDurabilityPenalty = tonumber(v.deathDurabilityPenalty) or 0.1,
+                    }
+                end
+            end
+        end
+    end
+
+    if type(snap.stack) == "table" then
+        if type(snap.stack.sizes) == "table" then
+            for tagKey, baseSz in pairs(snap.stack.sizes) do
+                local n = tonumber(baseSz)
+                if type(tagKey) == "string" and n and n > 0 and origStackSizes[tagKey] == nil then
+                    origStackSizes[tagKey] = n
+                end
+            end
+        end
+        if origStackBonusPerTier == nil and tonumber(snap.stack.bonusPerTier) ~= nil then
+            origStackBonusPerTier = tonumber(snap.stack.bonusPerTier)
+        end
+        if origMaxDropStackSize == nil and tonumber(snap.stack.maxDropStackSize) ~= nil then
+            origMaxDropStackSize = tonumber(snap.stack.maxDropStackSize)
+        end
+    end
+    lastBaselineSnapshotJson = raw
+end
 
 --- 按配置倍率原地调整 GlobalItemData 的各类物品堆叠上限。
 -- 自动跳过基础堆叠 <= 1 的武器/防具/工具，避免耐久或强化词条异常合并。
@@ -449,6 +555,8 @@ local function getHarvestConfigKey()
 end
 
 local function applyStackSizeMultiplier()
+    ensureBaselineSessionSynced()
+
     local gid = cachedGlobalItemData
     if not safeValid(gid) then
         local ok, found = pcall(FindFirstOf, "GlobalItemData")
@@ -460,11 +568,22 @@ local function applyStackSizeMultiplier()
         end
     end
 
+    local capturedNewBaseline = false
     if origStackBonusPerTier == nil then
-        pcall(function() origStackBonusPerTier = gid.ItemStackBonusPerTier end)
+        pcall(function()
+            if gid.ItemStackBonusPerTier ~= nil then
+                origStackBonusPerTier = gid.ItemStackBonusPerTier
+                capturedNewBaseline = true
+            end
+        end)
     end
     if origMaxDropStackSize == nil then
-        pcall(function() origMaxDropStackSize = gid.MaxDropStackSize end)
+        pcall(function()
+            if gid.MaxDropStackSize ~= nil then
+                origMaxDropStackSize = gid.MaxDropStackSize
+                capturedNewBaseline = true
+            end
+        end)
     end
 
     local mult = (cfg.stackEnabled and cfg.stackMultiplier and cfg.stackMultiplier > 1) and cfg.stackMultiplier or 1
@@ -484,6 +603,7 @@ local function applyStackSizeMultiplier()
             local curVal = valParam:get()
             if origStackSizes[keyTag] == nil then
                 origStackSizes[keyTag] = curVal
+                capturedNewBaseline = true
             end
             local baseVal = origStackSizes[keyTag]
             -- 保护基础堆叠 <= 1 的武器、防具、工具，防止耐久或强化异常合并
@@ -509,6 +629,10 @@ local function applyStackSizeMultiplier()
         end)
     end
 
+    if capturedNewBaseline then
+        saveRuntimeBaselineSnapshot()
+    end
+
     if #summaryParts > 0 then
         lastStackSummary = table.concat(summaryParts, " | ")
     end
@@ -518,78 +642,199 @@ end
 -- 5. 功能二 & 功能五 & 死亡保护：原地覆写运行时 USurvivalGameModeSettings
 -- ============================================================
 
+--- 判断 USurvivalGameModeSettings 对象是否为随进程常驻内存的蓝图 CDO（如 Default__BP_NormalModeSettings_C）。
+local function isGameModeSettingsCdo(gms, fullName)
+    local fn = fullName or ""
+    if fn == "" and safeValid(gms) then
+        pcall(function() fn = gms:GetFullName() or "" end)
+    end
+    if fn:find("Default__", 1, true) ~= nil then
+        return true
+    end
+    local low = fn:lower()
+    if (low:find("bp_normalmodesettings", 1, true)
+        or low:find("bp_relaxedmodesettings", 1, true)
+        or low:find("bp_hardmodesettings", 1, true)
+        or low:find("bp_creativemodesettings", 1, true)
+        or low:find("bp_creativecreaturesmodesettings", 1, true)
+        or low:find("bp_inventormodesettings", 1, true))
+        and (not fn:match("_%d+$")) then
+        return true
+    end
+    return false
+end
+
+--- 确保指定 USurvivalGameModeSettings 对象的原版基准已被安全锁定（常驻 CDO 进程内永不清空，非 CDO 临时实例按完整对象名独立管理）。
+local function ensureGameModeBaseline(gms)
+    if not safeValid(gms) then return nil, nil, false end
+    ensureBaselineSessionSynced()
+
+    local fullName = ""
+    pcall(function() fullName = gms:GetFullName() or "" end)
+    local addr = gms:GetAddress()
+    local isCdo = isGameModeSettingsCdo(gms, fullName)
+    local key = isCdo and ((fullName ~= "") and fullName or ("CDO@" .. tostring(addr)))
+        or (fullName .. "@" .. tostring(addr))
+
+    local store = isCdo and cdoGameModeBaselines or transientGameModeBaselines
+    local base = store[key]
+    if not base then
+        local rawP = tonumber(gms.PlayerDamageMultiplier)
+        if not rawP or rawP <= 0 then rawP = 1.0 end
+        local rawE = tonumber(gms.EnemyDamageMultiplier)
+        if not rawE or rawE <= 0 then rawE = 1.0 end
+        local baseDeathBehavior = 0
+        local baseDurPenalty = 0.1
+        pcall(function() baseDeathBehavior = gms.DeathBehavior or 0 end)
+        pcall(function() baseDurPenalty = gms.ItemDurabilityPenaltyOnDeathPercentage or 0.1 end)
+        base = {
+            player = rawP,
+            enemy = rawE,
+            autoComplete = (gms.bAutoCompleteBuildings == true),
+            requireIngredients = (gms.bRecipesRequireIngredients ~= false),
+            unlockAll = (gms.bUnlockAllRecipes == true),
+            deathBehavior = baseDeathBehavior,
+            deathDurabilityPenalty = baseDurPenalty,
+        }
+        store[key] = base
+        if isCdo then
+            saveRuntimeBaselineSnapshot()
+        end
+    end
+    return key, base, isCdo
+end
+
+--- 将单个已改写的 USurvivalGameModeSettings 句柄按原版基准无损还原（仅还原对应角色曾改写过的权限分组字段）。
+local function restoreGameModeSettingsEntry(entry)
+    if not entry or not safeValid(entry.obj) or not entry.base then return end
+    local gms = entry.obj
+    local base = entry.base
+
+    if entry.touchedHostFields then
+        pcall(function()
+            if math.abs((tonumber(gms.PlayerDamageMultiplier) or base.player) - base.player) > 0.0001 then
+                gms.PlayerDamageMultiplier = base.player
+            end
+        end)
+        pcall(function()
+            if math.abs((tonumber(gms.EnemyDamageMultiplier) or base.enemy) - base.enemy) > 0.0001 then
+                gms.EnemyDamageMultiplier = base.enemy
+            end
+        end)
+        pcall(function()
+            if gms.bAutoCompleteBuildings ~= base.autoComplete then
+                gms.bAutoCompleteBuildings = base.autoComplete
+            end
+        end)
+        pcall(function()
+            if gms.DeathBehavior ~= base.deathBehavior then
+                gms.DeathBehavior = base.deathBehavior
+            end
+        end)
+        pcall(function()
+            local curPen = gms.ItemDurabilityPenaltyOnDeathPercentage or 0.0
+            if math.abs(curPen - base.deathDurabilityPenalty) > 0.0001 then
+                gms.ItemDurabilityPenaltyOnDeathPercentage = base.deathDurabilityPenalty
+            end
+        end)
+    end
+
+    if entry.touchedClientFields then
+        pcall(function()
+            if gms.bRecipesRequireIngredients ~= base.requireIngredients then
+                gms.bRecipesRequireIngredients = base.requireIngredients
+            end
+        end)
+        pcall(function()
+            if gms.bUnlockAllRecipes ~= base.unlockAll then
+                gms.bUnlockAllRecipes = base.unlockAll
+            end
+        end)
+    end
+end
+
+--- 还原全部（或除 keepKey 外其余全部）已改写的 USurvivalGameModeSettings 句柄，防止离图/切难度跨存档串味。
+-- 注意：此函数只还原 UE 对象字段并移出活跃句柄表，绝不清空常驻 CDO 原版基准表 cdoGameModeBaselines。
+local function restoreAllModifiedGameModeSettings(keepKey)
+    local toRemove = {}
+    for k, entry in pairs(activeModifiedGameModeHandles) do
+        if keepKey == nil or k ~= keepKey then
+            restoreGameModeSettingsEntry(entry)
+            table.insert(toRemove, k)
+        end
+    end
+    for _, k in ipairs(toRemove) do
+        activeModifiedGameModeHandles[k] = nil
+    end
+end
+
 --- 原地覆写运行时游戏模式设置（伤害倍率、无材料建造/制作、死亡背包保留与免除死亡耐久惩罚）。
--- 设计约束（见 ADR-0001）：只直接修改活跃 USurvivalGameModeSettings 字段并缓存原版基准值用于还原，
--- 绝不调用 SwapToCustom / SetGameMode / UpdateCustomSettings，从而保持原版生存模式、100% 不影响 Steam 成就。
--- @param isHost 当前端是否具备房主权威；死亡保护类设置仅在房主端写入，由主机自然同步给全队。
+-- 设计约束（见 ADR-0001）：
+--   1. 只直接修改活跃 USurvivalGameModeSettings 字段，绝不调用 SwapToCustom / SetGameMode / UpdateCustomSettings，100% 保留 Steam 成就；
+--   2. 常驻蓝图 CDO 原版基准在进程内永不清空并写入会话快照，彻底杜绝跨读档与热重载复利叠乘；
+--   3. 严格遵守房主权威：战斗伤害倍率、无材料秒建与死亡保护仅房主写入，客机端仅同步免费制作与解锁配方以点亮本地工作台按钮。
+-- @param isHost 当前端是否具备房主权威。
 -- @param gsIn   调用方已缓存并校验有效的 SurvivalGameState，避免重复 FindFirstOf 扫描。
--- @return livePlayerDmg, liveEnemyDmg, diffName, liveKeepInv, liveNoDurPenalty
+-- @return livePlayerDmg, liveEnemyDmg, basePlayerDmg, baseEnemyDmg, diffName, liveKeepInv, liveNoDurPenalty
 local function applyGameModeSettings(isHost, gsIn)
     local livePlayerDmg = 1.0
     local liveEnemyDmg = 1.0
+    local basePlayerDmg = 1.0
+    local baseEnemyDmg = 1.0
     local diffName = "未知"
     local liveKeepInv = false
     local liveNoDurPenalty = false
     local appliedAny = false
+    local activeKey = nil
 
     local function applyToSettings(gms)
         if not safeValid(gms) then return end
-        local addr = gms:GetAddress()
-        if not origDamageMap[addr] then
-            local baseDeathBehavior = 0
-            local baseDurPenalty = 0.1
-            pcall(function() baseDeathBehavior = gms.DeathBehavior or 0 end)
-            pcall(function() baseDurPenalty = gms.ItemDurabilityPenaltyOnDeathPercentage or 0.1 end)
-            origDamageMap[addr] = {
-                player = gms.PlayerDamageMultiplier or 1.0,
-                enemy = gms.EnemyDamageMultiplier or 1.0,
-                autoComplete = (gms.bAutoCompleteBuildings == true),
-                requireIngredients = (gms.bRecipesRequireIngredients ~= false),
-                unlockAll = (gms.bUnlockAllRecipes == true),
-                deathBehavior = baseDeathBehavior,
-                deathDurabilityPenalty = baseDurPenalty,
+        local key, base, isCdo = ensureGameModeBaseline(gms)
+        if not key or not base then return end
+        activeKey = key
+
+        local handle = activeModifiedGameModeHandles[key]
+        if not handle then
+            handle = {
+                obj = gms,
+                isCdo = isCdo,
+                key = key,
+                base = base,
+                touchedHostFields = false,
+                touchedClientFields = false,
             }
-        end
-        local base = origDamageMap[addr]
-
-        -- 1. 伤害倍率（以原版难度基准值按比例缩放，关闭时无损还原）
-        local targetP = cfg.damageEnabled and (base.player * (cfg.playerDamageMultiplier or 1.0)) or base.player
-        local targetE = cfg.damageEnabled and (base.enemy * (cfg.enemyDamageMultiplier or 1.0)) or base.enemy
-        if math.abs((gms.PlayerDamageMultiplier or 1.0) - targetP) > 0.001 then
-            gms.PlayerDamageMultiplier = targetP
-        end
-        if math.abs((gms.EnemyDamageMultiplier or 1.0) - targetE) > 0.001 then
-            gms.EnemyDamageMultiplier = targetE
+            activeModifiedGameModeHandles[key] = handle
+        else
+            handle.obj = gms
+            handle.base = base
         end
 
-        -- 2. 建筑建设无材料立刻建成 / 工作台与背包合成制作无需材料 / 可选解锁全部配方
-        -- 注意：Lua 中 `cond and false or fallback` 会因 false 为假值而永远落回 fallback，必须显式用 if 分支赋值！
-        local targetAutoBuild = base.autoComplete
-        if cfg.instantBuildEnabled then
-            targetAutoBuild = true
-        end
-        local targetReqIngr = base.requireIngredients
-        if cfg.freeCraftEnabled then
-            targetReqIngr = false
-        end
-        local targetUnlock = base.unlockAll
-        if cfg.unlockAllRecipes then
-            targetUnlock = true
-        end
-
-        if gms.bAutoCompleteBuildings ~= targetAutoBuild then
-            gms.bAutoCompleteBuildings = targetAutoBuild
-        end
-        if gms.bRecipesRequireIngredients ~= targetReqIngr then
-            gms.bRecipesRequireIngredients = targetReqIngr
-        end
-        if gms.bUnlockAllRecipes ~= targetUnlock then
-            gms.bUnlockAllRecipes = targetUnlock
-        end
-
-        -- 3. 死亡背包保留与免除死亡装备耐久惩罚（仅房主权威端写入，关闭即精准还原原版难度设置）
-        -- EPlayerDeathBehavior 枚举：0=DropItemsOnDeath（原版掉落）, 1=KeepItemsOnDeath（保留全部物品）
+        -- 1. 房主权威字段：战斗伤害倍率、无材料秒建、死亡背包保留与死亡装备耐久惩罚
+        --    客机端严禁覆写本地伤害/秒建/死亡 CDO，防止污染客机本地常驻 CDO 或显示误导数值。
         if isHost then
+            handle.touchedHostFields = true
+
+            local pMult = tonumber(cfg.playerDamageMultiplier) or 1.0
+            local eMult = tonumber(cfg.enemyDamageMultiplier) or 1.0
+            local targetP = cfg.damageEnabled and (base.player * pMult) or base.player
+            local targetE = cfg.damageEnabled and (base.enemy * eMult) or base.enemy
+            if math.abs((tonumber(gms.PlayerDamageMultiplier) or base.player) - targetP) > 0.0001 then
+                gms.PlayerDamageMultiplier = targetP
+            end
+            if math.abs((tonumber(gms.EnemyDamageMultiplier) or base.enemy) - targetE) > 0.0001 then
+                gms.EnemyDamageMultiplier = targetE
+            end
+
+            -- 注意：Lua 中 `cond and false or fallback` 会因 false 为假值而永远落回 fallback，必须显式用 if 分支赋值！
+            local targetAutoBuild = base.autoComplete
+            if cfg.instantBuildEnabled then
+                targetAutoBuild = true
+            end
+            if gms.bAutoCompleteBuildings ~= targetAutoBuild then
+                gms.bAutoCompleteBuildings = targetAutoBuild
+            end
+
+            -- EPlayerDeathBehavior 枚举：0=DropItemsOnDeath（原版掉落）, 1=KeepItemsOnDeath（保留全部物品）
             local targetDeathBehavior = cfg.keepInventoryOnDeath and 1 or base.deathBehavior
             local targetDurPenalty = cfg.noDeathDurabilityPenalty and 0.0 or base.deathDurabilityPenalty
             pcall(function()
@@ -605,8 +850,27 @@ local function applyGameModeSettings(isHost, gsIn)
             end)
         end
 
-        livePlayerDmg = gms.PlayerDamageMultiplier
-        liveEnemyDmg = gms.EnemyDamageMultiplier
+        -- 2. 制作与配方本地 UI 标志（免费制作与解锁配方需房主与客机各自勾选以点亮工作台按钮，关闭即无损还原原设定）
+        handle.touchedClientFields = true
+        local targetReqIngr = base.requireIngredients
+        if cfg.freeCraftEnabled then
+            targetReqIngr = false
+        end
+        local targetUnlock = base.unlockAll
+        if cfg.unlockAllRecipes then
+            targetUnlock = true
+        end
+        if gms.bRecipesRequireIngredients ~= targetReqIngr then
+            gms.bRecipesRequireIngredients = targetReqIngr
+        end
+        if gms.bUnlockAllRecipes ~= targetUnlock then
+            gms.bUnlockAllRecipes = targetUnlock
+        end
+
+        livePlayerDmg = tonumber(gms.PlayerDamageMultiplier) or base.player
+        liveEnemyDmg = tonumber(gms.EnemyDamageMultiplier) or base.enemy
+        basePlayerDmg = base.player
+        baseEnemyDmg = base.enemy
         pcall(function() liveKeepInv = (gms.DeathBehavior == 1) end)
         pcall(function() liveNoDurPenalty = ((gms.ItemDurabilityPenaltyOnDeathPercentage or 0.0) <= 0.0001) end)
         appliedAny = true
@@ -646,7 +910,12 @@ local function applyGameModeSettings(isHost, gsIn)
         end
     end
 
-    return livePlayerDmg, liveEnemyDmg, diffName, liveKeepInv, liveNoDurPenalty
+    -- 若玩家在暂停菜单在线切换了原版难度（例如中等 <-> 简易），立即把旧难度 CDO 无损还原为原版基准
+    if activeKey ~= nil then
+        restoreAllModifiedGameModeSettings(activeKey)
+    end
+
+    return livePlayerDmg, liveEnemyDmg, basePlayerDmg, baseEnemyDmg, diffName, liveKeepInv, liveNoDurPenalty
 end
 
 -- ============================================================
@@ -4555,6 +4824,7 @@ local function buildAllUnderConstructionBlueprints()
         local sm = gs.SurvivalModeManagerComponent
         if safeValid(sm) and safeValid(sm.GameModeSettings) then
             gms = sm.GameModeSettings
+            ensureGameModeBaseline(gms)
             prevAutoComplete = (gms.bAutoCompleteBuildings == true)
             if not prevAutoComplete then
                 gms.bAutoCompleteBuildings = true
@@ -4770,14 +5040,16 @@ local function pollConfig()
     return true
 end
 
---- 将当前世界状态、实时伤害/死亡保护生效值及乳牙统计按脏检查原子写入 data/status.json（无变化时零写盘）。
-local function writeRuntimeStatus(inWorld, isHost, diffName, liveP, liveE, liveKeepInv, liveNoDurPenalty)
+--- 将当前世界状态、实时伤害/原版基准/死亡保护生效值及乳牙统计按脏检查原子写入 data/status.json（无变化时零写盘）。
+local function writeRuntimeStatus(inWorld, isHost, diffName, liveP, liveE, baseP, baseE, liveKeepInv, liveNoDurPenalty)
     local encoded = json.encode({
         inWorld = inWorld,
         isHost = isHost,
         difficulty = diffName,
         livePlayerDamage = liveP,
         liveEnemyDamage = liveE,
+        basePlayerDamage = baseP,
+        baseEnemyDamage = baseE,
         liveKeepInventoryOnDeath = liveKeepInv == true,
         liveNoDeathDurabilityPenalty = liveNoDurPenalty == true,
         uncollectedMilkMolars = molarStats.unMilk,
@@ -4858,10 +5130,13 @@ local function onGameThreadTick()
             local isHost = true
             pcall(function() isHost = gs:HasAuthority() end)
 
-            -- 检测到切换世界/新读档（含暂停菜单直接读另一个档，不经过主菜单），彻底重置上一存档瞬态与防刷缓存
+            -- 检测到切换世界/新读档（含暂停菜单直接读另一个档，不经过主菜单），先无损还原旧世界已改写的游戏模式设置，再清理上一存档瞬态与防刷缓存
+            -- 严格遵守 ADR-0001：绝不清空 cdoGameModeBaselines，避免跨存档常驻蓝图 CDO 发生复利叠乘！
             local worldKey = gs:GetAddress()
             local enteredNewWorld = (catalogBuiltForWorld ~= worldKey)
             if enteredNewWorld then
+                restoreAllModifiedGameModeSettings()
+                transientGameModeBaselines = {}
                 catalogBuiltForWorld = worldKey
                 worldEnterClock = now
                 worldInitialScanDone = false
@@ -4874,7 +5149,6 @@ local function onGameThreadTick()
                 noFoliageRows = {}
                 knownCatalogMeta = {}
                 cachedWorldIsms = nil
-                origDamageMap = {}
                 harvestBoostHits = 0
                 spawnLootActiveDepth = {}
                 spawnLootRestoreMap = {}
@@ -4903,7 +5177,7 @@ local function onGameThreadTick()
             end
 
             -- 缓存句柄轻心跳维持 USurvivalGameModeSettings 原地覆写（兼顾 ADR-0001 与零 GObjects 扫描）
-            local liveP, liveE, diffName, liveKeepInv, liveNoDurPenalty = applyGameModeSettings(isHost, gs)
+            local liveP, liveE, baseP, baseE, diffName, liveKeepInv, liveNoDurPenalty = applyGameModeSettings(isHost, gs)
 
             -- 进图 2.5 秒后执行一次性初始扫描；彻底停用任何全图 LootComponent 扫表与周期全图 LOD 扫表（见 ADR-0004 / ADR-0005）
             local harvestKey = getHarvestConfigKey()
@@ -4912,7 +5186,7 @@ local function onGameThreadTick()
                 lastStackConfigKey = getStackConfigKey()
                 lastHarvestConfigKey = harvestKey
                 applyStackSizeMultiplier()
-                liveP, liveE, diffName, liveKeepInv, liveNoDurPenalty = applyGameModeSettings(isHost, gs)
+                liveP, liveE, baseP, baseE, diffName, liveKeepInv, liveNoDurPenalty = applyGameModeSettings(isHost, gs)
                 refreshWorldCatalogAndPins(true, false)
                 lastStatusMessage = "已就绪！按 M 查看乳牙与追踪资源，按 Insert/F8 调节参数"
             elseif worldInitialScanDone and (harvestKey ~= lastHarvestConfigKey) then
@@ -4922,11 +5196,13 @@ local function onGameThreadTick()
             -- 在世界句柄与设置刷新后再消费一次性操作指令，确保指令看到最新世界状态且反馈提示不被“正在加载”覆盖
             processActions()
 
-            writeRuntimeStatus(true, isHost, diffName, liveP, liveE, liveKeepInv, liveNoDurPenalty)
+            writeRuntimeStatus(true, isHost, diffName, liveP, liveE, baseP, baseE, liveKeepInv, liveNoDurPenalty)
         else
             processActions()
-            -- 退出存档返回主菜单时彻底清空旧世界对象地址与防刷黑名单缓存，避免悬空地址复用
+            -- 退出存档返回主菜单时先无损还原常驻蓝图 CDO 与旧世界设置，再清空瞬态对象地址与防刷黑名单缓存（绝不清空 cdoGameModeBaselines）
             if catalogBuiltForWorld ~= nil or cachedPawnAddr ~= nil then
+                restoreAllModifiedGameModeSettings()
+                transientGameModeBaselines = {}
                 catalogBuiltForWorld = nil
                 worldInitialScanDone = false
                 cachedGameState = nil
@@ -4945,7 +5221,6 @@ local function onGameThreadTick()
                 noFoliageRows = {}
                 knownCatalogMeta = {}
                 cachedWorldIsms = nil
-                origDamageMap = {}
                 harvestBoostHits = 0
                 spawnLootActiveDepth = {}
                 spawnLootRestoreMap = {}
@@ -4969,7 +5244,7 @@ local function onGameThreadTick()
                     writeAtomicText(MAP_LIVE_PATH, json.encode({ mapOpen = false }))
                 end
             end
-            writeRuntimeStatus(false, true, "未进入存档", 1.0, 1.0, false, false)
+            writeRuntimeStatus(false, true, "未进入存档", 1.0, 1.0, 1.0, 1.0, false, false)
         end
     end
 end
@@ -5011,7 +5286,7 @@ local function bootstrapOnGameThread()
 
     if type(LoopInGameThreadWithDelay) == "function" then
         mainSchedulerHandle = LoopInGameThreadWithDelay(100, onScheduledGameThreadCheck)
-        logInfo("GroundedQoL v1.1.1 初始化完成（纯 GameThread 单线程调度零闪退 + 采集入包倍率零模板污染 + 客机独立地图追踪 + 菜单期光标零闪烁）！按 Insert 或 F8 打开中文菜单。")
+        logInfo("GroundedQoL v1.1.2 初始化完成（纯 GameThread 单线程调度零闪退 + 游戏模式 CDO 基准零复利 + 采集入包倍率零模板污染 + 客机独立地图追踪 + 菜单期光标零闪烁）！按 Insert 或 F8 打开中文菜单。")
     else
         logInfo("警告：当前 UE4SS 版本缺少 LoopInGameThreadWithDelay，请升级至 RE-UE4SS v3.0.1+ / v4.x！")
     end

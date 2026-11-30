@@ -126,6 +126,14 @@ void IpcBridge::Initialize(const std::wstring& dllDirectory) {
         m_dataDir += L"data";
         CreateDirectoryW(m_dataDir.c_str(), nullptr);
 
+        // 每次游戏进程启动写出唯一进程会话标识，并清理上一进程遗留的运行时基准快照（防 UE4SS 热重载二次叠乘，重启即重采）
+        json sessionJson{
+            {"session", m_actionSession},
+            {"pid", static_cast<unsigned long>(GetCurrentProcessId())},
+        };
+        AtomicWriteText(m_dataDir + L"\\session.json", sessionJson.dump());
+        DeleteFileW((m_dataDir + L"\\runtime_baselines.json").c_str());
+
         if (!LoadConfigLocked()) {
             // 首次启动或旧配置文件损坏时同步写出完整默认配置，确保 Lua 端与回归测试立即可读取
             auto defaultCfg = std::make_shared<ModConfig>();
@@ -465,6 +473,8 @@ void IpcBridge::PollFilesOnWorker() {
                 rs->difficulty = j.value("difficulty", "未知");
                 rs->livePlayerDamage = j.value("livePlayerDamage", 1.0f);
                 rs->liveEnemyDamage = j.value("liveEnemyDamage", 1.0f);
+                rs->basePlayerDamage = j.value("basePlayerDamage", 1.0f);
+                rs->baseEnemyDamage = j.value("baseEnemyDamage", 1.0f);
                 rs->liveKeepInventoryOnDeath = j.value("liveKeepInventoryOnDeath", false);
                 rs->liveNoDeathDurabilityPenalty = j.value("liveNoDeathDurabilityPenalty", false);
                 rs->uncollectedMilkMolars = j.value("uncollectedMilkMolars", 0);

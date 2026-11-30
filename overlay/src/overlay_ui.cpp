@@ -925,18 +925,23 @@ void RenderModMenuWindow(const ModConfig& immutableCfg, ModConfig& cfg, bool& cf
             ImGui::Separator();
             ImGui::Spacing();
 
-            // 2. 玩家伤害倍率
+            // 2. 战斗伤害倍率（相对难度原版基准缩放，遵循房主权威）
+            const bool isClientBlocked = status.inWorld && !status.isHost;
             ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.35f, 1.0f), "2. 战斗伤害倍率（房主设置全队生效，不影响成就）");
+            ImGui::BeginDisabled(isClientBlocked);
             if (ImGui::Checkbox("启用伤害倍率调整##dmg", &cfg.damageEnabled)) cfgDirty = true;
             ImGui::BeginDisabled(!cfg.damageEnabled);
             if (ImGui::SliderFloat("玩家伤害倍率##pdmg", &cfg.playerDamageMultiplier, 0.5f, 10.0f, "%.2f 倍")) {
                 cfgDirty = true;
             }
-            for (float p : {1.0f, 1.25f, 1.5f, 2.0f, 3.0f, 5.0f}) {
+            static const struct { float val; const char* label; } kPlayerDmgPresets[] = {
+                {1.0f, "1x"}, {1.25f, "1.25x"}, {1.5f, "1.5x"}, {2.0f, "2x"}, {3.0f, "3x"}, {5.0f, "5x"},
+            };
+            for (const auto& preset : kPlayerDmgPresets) {
                 char btn[32];
-                std::snprintf(btn, sizeof(btn), "%.2gx##pd%.2f", p, p);
+                std::snprintf(btn, sizeof(btn), "%s##pd%.2f", preset.label, preset.val);
                 if (ImGui::SmallButton(btn)) {
-                    cfg.playerDamageMultiplier = p;
+                    cfg.playerDamageMultiplier = preset.val;
                     cfgDirty = true;
                 }
                 ImGui::SameLine();
@@ -946,9 +951,31 @@ void RenderModMenuWindow(const ModConfig& immutableCfg, ModConfig& cfg, bool& cf
             if (ImGui::SliderFloat("怪物伤害倍率（可选微调难度）##edmg", &cfg.enemyDamageMultiplier, 0.2f, 3.0f, "%.2f 倍")) {
                 cfgDirty = true;
             }
+            static const struct { float val; const char* label; } kEnemyDmgPresets[] = {
+                {0.5f, "0.5x"}, {0.75f, "0.75x"}, {1.0f, "1x"}, {1.5f, "1.5x"}, {2.0f, "2x"},
+            };
+            for (const auto& preset : kEnemyDmgPresets) {
+                char btn[32];
+                std::snprintf(btn, sizeof(btn), "%s##ed%.2f", preset.label, preset.val);
+                if (ImGui::SmallButton(btn)) {
+                    cfg.enemyDamageMultiplier = preset.val;
+                    cfgDirty = true;
+                }
+                ImGui::SameLine();
+            }
+            ImGui::NewLine();
             ImGui::EndDisabled();
-            ImGui::TextDisabled("当前游戏实时数值：玩家伤害 %.2fx | 怪物伤害 %.2fx",
-                                status.livePlayerDamage, status.liveEnemyDamage);
+            ImGui::EndDisabled();
+            if (isClientBlocked) {
+                ImGui::TextColored(
+                    ImVec4(1.0f, 0.72f, 0.32f, 1.0f),
+                    "当前为联机客机，仅房主可调整战斗伤害倍率；最终伤害由房主世界统一结算。");
+            } else {
+                ImGui::TextDisabled(
+                    "当前游戏实时数值：玩家 原版 %.2fx -> 实时 %.2fx | 怪物 原版 %.2fx -> 实时 %.2fx",
+                    status.basePlayerDamage, status.livePlayerDamage,
+                    status.baseEnemyDamage, status.liveEnemyDamage);
+            }
 
             ImGui::Spacing();
             ImGui::Separator();
@@ -985,11 +1012,12 @@ void RenderModMenuWindow(const ModConfig& immutableCfg, ModConfig& cfg, bool& cf
             ImGui::Spacing();
 
             // 4. 工作台建设、合成与制作无需材料立刻完成
-            const bool isClientBlocked = status.inWorld && !status.isHost;
             ImGui::TextColored(ImVec4(0.95f, 0.65f, 1.0f, 1.0f), "4. 无材料秒建与免费合成（工作台/建筑/工具制作，不影响成就）");
+            ImGui::BeginDisabled(isClientBlocked);
             if (ImGui::Checkbox("建造无需材料立刻建成（含工作台等全部建筑蓝图，房主开启全队生效）##instbuild", &cfg.instantBuildEnabled)) {
                 cfgDirty = true;
             }
+            ImGui::EndDisabled();
             if (ImGui::Checkbox("工作台/背包免费合成、修理与武器防具升级（无需材料，不含纺车/烤炉/研磨机等队列加工台）##freecraft", &cfg.freeCraftEnabled)) {
                 cfgDirty = true;
             }
@@ -997,13 +1025,17 @@ void RenderModMenuWindow(const ModConfig& immutableCfg, ModConfig& cfg, bool& cf
                 cfgDirty = true;
             }
             if (ImGui::Button("一键全开（秒建 + 免费制作）")) {
-                cfg.instantBuildEnabled = true;
+                if (!isClientBlocked) {
+                    cfg.instantBuildEnabled = true;
+                }
                 cfg.freeCraftEnabled = true;
                 cfgDirty = true;
             }
             ImGui::SameLine();
             if (ImGui::Button("一键关闭无材料模式")) {
-                cfg.instantBuildEnabled = false;
+                if (!isClientBlocked) {
+                    cfg.instantBuildEnabled = false;
+                }
                 cfg.freeCraftEnabled = false;
                 cfg.unlockAllRecipes = false;
                 cfgDirty = true;
