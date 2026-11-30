@@ -1,4 +1,286 @@
-# 《禁闭求生 (Grounded)》体验增强工具箱 · GroundedQoL
+<div align="center">
+
+# GroundedQoL — Grounded Quality-of-Life Mod & Live Map Radar
+
+### 《禁闭求生 (Grounded)》体验增强工具箱
+
+<p>
+  <strong>All-in-one QoL mod for Steam <em>Grounded</em>: Live M-Map Milk Molar &amp; Resource/Creature Radar, Stack / Damage / Harvest Multipliers, Instant Free Build &amp; Craft, Death Inventory Protection &amp; Backpack Recovery — Co-op Friendly &amp; 100% Steam Achievement Safe.</strong>
+</p>
+<p>
+  专为 Steam 版<strong>《禁闭求生 (Grounded)》</strong>打造的轻量级体验增强 Mod：内置<strong>游戏内悬浮菜单</strong>与 <strong>“M” 键大地图实时雷达</strong>，涵盖乳牙/全资源生物追踪、堆叠/伤害/采集倍率、无材料秒建免费制作、死亡保包与一键找包，<strong>支持多人联机且不影响 Steam 成就</strong>。
+</p>
+
+<p>
+  <a href="https://github.com/XinLinYu/grounded-toolkit-mod/releases/latest">
+    <img src="https://img.shields.io/github/v/release/XinLinYu/grounded-toolkit-mod?style=flat-square&color=0ea5e9&label=Latest%20Release" alt="Latest Release" />
+  </a>
+  <a href="https://github.com/XinLinYu/grounded-toolkit-mod/releases">
+    <img src="https://img.shields.io/github/downloads/XinLinYu/grounded-toolkit-mod/total?style=flat-square&color=10b981&label=Downloads" alt="Total Downloads" />
+  </a>
+  <a href="https://github.com/XinLinYu/grounded-toolkit-mod/stargazers">
+    <img src="https://img.shields.io/github/stars/XinLinYu/grounded-toolkit-mod?style=flat-square&color=f59e0b&label=Stars" alt="GitHub Stars" />
+  </a>
+  <a href="./LICENSE">
+    <img src="https://img.shields.io/github/license/XinLinYu/grounded-toolkit-mod?style=flat-square&color=8b5cf6&label=License" alt="MIT License" />
+  </a>
+  <img src="https://img.shields.io/badge/Grounded-v1.4.7%20(Steam)-22c55e?style=flat-square&logo=steam&logoColor=white" alt="Grounded v1.4.7 Steam" />
+  <img src="https://img.shields.io/badge/OS-Windows%2010%2F11%20x64-0078d4?style=flat-square" alt="Windows 10/11 64-bit" />
+  <img src="https://img.shields.io/badge/Graphics-DX12%20%2F%20DX11-6366f1?style=flat-square" alt="DirectX 12 and DirectX 11" />
+  <img src="https://img.shields.io/badge/Steam%20Achievements-100%25%20Safe-16a34a?style=flat-square" alt="Steam Achievements Safe" />
+</p>
+
+<p>
+  <strong>🌐 Language / 语言切换：</strong>
+  <a href="#english"><strong>English</strong></a>
+  &nbsp;·&nbsp;
+  <a href="#chinese"><strong>简体中文</strong></a>
+  &nbsp;·&nbsp;
+  <a href="#screenshots"><strong>Screenshots / 功能截图</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/XinLinYu/grounded-toolkit-mod/releases/latest"><strong>⬇️ Download v1.1.2 / 下载最新版</strong></a>
+</p>
+
+</div>
+
+---
+
+<a id="screenshots"></a>
+
+## Feature Screenshots (`v1.1.2`) · 最新版本功能截图预览
+
+> Press **`Insert`** or **`F8`** in-game to open the overlay menu (`v1.1.2`) · 游戏内按 **`Insert`** 或 **`F8`** 随时呼出功能菜单
+
+| Stack, Combat Damage & Harvest Multipliers<br />核心倍率：堆叠上限 / 战斗伤害 / 采集入包与搬运 | Instant Free Build, Free Craft & Death Protection<br />无材料秒建 / 免费制作 / 死亡保包与一键找包 |
+| :---: | :---: |
+| <img src="./docs/images/menu-multipliers.png" alt="GroundedQoL v1.1.2 Core Multipliers Menu: Stack size 10x, Player & Enemy Combat Damage Base-to-Live readout, and Harvest & Hauling 3x multiplier" width="100%" /> | <img src="./docs/images/menu-build-death.png" alt="GroundedQoL v1.1.2 Instant Build, Free Crafting, Keep Inventory on Death, No Durability Penalty, and One-Click Backpack Recovery" width="100%" /> |
+| **M-Map Tracker Catalog (436 Items) & Built-in Chinese IME**<br />**“M” 地图追踪面板（全图目录检索 + 顶层自绘中文候选条）** | **Hotkeys, Hybrid IME Mode & Co-op Host/Client Guide**<br />**快捷键、混合输入法模式与多人联机说明** |
+| <img src="./docs/images/menu-map-tracker.png" alt="GroundedQoL v1.1.2 M-Map Resource and Creature Tracker with 436 catalog items, Resource Surveyor sync, and foreground self-drawn Chinese IME candidate bar" width="100%" /> | <img src="./docs/images/menu-shortcuts-coop.png" alt="GroundedQoL v1.1.2 Hotkeys, Hybrid IME Candidate Bar settings, and Co-op Multiplayer Host/Client sharing guide" width="100%" /> |
+
+---
+
+<a id="english"></a>
+
+## English
+
+> **Quick Jump:** [Highlights](#en-features) · [Installation](#en-install) · [Hotkeys & Menu](#en-hotkeys) · [Co-op Multiplayer](#en-coop) · [FAQ](#en-faq) · [Changelog](#en-changelog) · [Build from Source](#en-dev) · [切换到简体中文](#chinese)
+
+**GroundedQoL** is a lightweight, zero-bloat Quality-of-Life (QoL) toolbox mod for the **Steam edition of *Grounded***, combining a native **DirectX 12 / DirectX 11 Dear ImGui overlay** with an **RE-UE4SS Lua gameplay engine**.
+
+Every multiplier and toggle can be adjusted live in-game without ever switching your save to Custom Game mode — keeping **Steam achievements 100% unlocked**.
+
+> [!NOTE]
+> **In-Game UI Language:** The in-game overlay menu labels are currently in Simplified Chinese, while the M-Map resource & creature search box natively supports **bilingual English and Chinese queries** (e.g., `Mint`, `Wolf Spider`, `Acorn`, `Quartzite`, `Clay`, `Black Widow`).
+
+<a id="en-features"></a>
+
+### Core Features
+
+#### 1. Live "M" Map Milk Molar & Full-World Resource / Creature Radar
+- **Out-of-the-Box Milk Molar Overlay**: Press `M` to open the native world map and immediately see all uncollected **Milk Molars (cyan circles)** and **Mega Milk Molars (gold diamonds)**, with optional **SCA.B Flavor Schemes (purple diamonds)** and dimmed collected molars.
+- **Track Any Resource, Ore, Chest, or Creature**: Search across the entire world catalog in **English or Simplified Chinese** and filter by category (Harvest Nodes/Ores, Ground Items, Creatures/Insects, Surveyable Items, Chests/Raw Science). Multi-select tracking assigns high-contrast palette colors with a live count legend on the right side of the map.
+- **Live Movement, Despawn & Respawn Sync**: Roaming insects (Wolf Spiders, Black Widows, Ladybugs, etc.) update in real time; collected nodes and slain creatures disappear automatically and reappear when they respawn in-game.
+- **Hover Distance & Elevation Indicator**: Hovering over any pin displays its name, distance in `cm / m`, and vertical elevation delta (**Above / Underground / Same Level**) — ideal for cave, tunnel, and treetop Milk Molars.
+- **Native 3D Team Waypoints & Resource Surveyor Integration**:
+  - Hover any map pin and press **`G`** or **`Ctrl + Left Click`** to drop a native 3D waypoint visible to all co-op teammates.
+  - One-click **Unlock All Resource Surveyors** and click **`[原版热区(全队)]`** on surveyable items to push the native red heatmap to the entire squad.
+- **Zero-Lag Native Map Alignment**: Reads UE4 Slate `FGeometry` directly at native frame rate when panning or zooming, scaling seamlessly across 1080p / 1440p / 4K and Windowed / Borderless / Fullscreen modes.
+
+#### 2. Item Stack Size Multiplier (Inventory & Storage Chests)
+- Freely adjustable from **`1x` to `50x`** (quick presets: `1x / 5x / 10x / 20x / 50x`, default **`10x`**).
+- **Single-Item Gear Protection**: Automatically skips weapons, armor, tools, and other stack-size-1 items to prevent durability or upgrade corruption.
+
+#### 3. Combat Damage Multipliers (Zero Compounding, Achievement Safe)
+- Independently tune **Player Damage (`0.5x–10.0x`**, presets `1x / 1.25x / 1.5x / 2x / 3x / 5x`, default **`1.5x`**) and **Enemy Damage (`0.2x–3.0x`**, presets `0.5x / 0.75x / 1x / 1.5x / 2x`, default **`1.0x`**) relative to your save's vanilla difficulty baseline (Mild / Medium / Whoa!).
+- Live **`Vanilla Base -> Active`** status readout backed by a process-wide persistent Blueprint CDO baseline lock and hot-reload session snapshot ([ADR-0001](./docs/adr/0001-in-place-gamemode-settings.md)), guaranteeing zero multiplier compounding across save reloads or UE4SS hot reloads.
+
+#### 4. Harvest, Loot & Hauling Multiplier (1× Ground Drops, 4-Layer Anti-Dupe)
+- Freely adjustable from **`1x` to `20x`** (presets `1x / 2x / 3x / 5x / 10x`, default **`3x`**) using a **"1× ground spawn, multiplied on pickup"** architecture ([ADR-0005](./docs/adr/0005-pickup-multiplier-and-transient-hauling-hook.md)):
+  - Keeps ground clutter clean at 1× while applying the multiplier synchronously on `E` pickup, empty-hand auto-equip, held-stack pickup, and creature looting (even on the very first pickup, matching the HUD toast).
+  - Supports **wild creature drops** and **perishable insect meats** (auto-clones across open inventory slots).
+  - Optional toggles for **carried hauling items** (Grass Planks / Weed Stems — transient pre/post scale capped at 12 per plant without ever reducing vanilla yields) and **natural ground pickups** (Sprigs, Plant Fiber, Pebblets, Mushrooms, Sap).
+  - **4-Layer Anti-Dupe Guard**: Player drops/throws, retrieved arrows, recycled buildings/blueprints, chest/roasting spit/jerky rack transfers, crafted outputs, and unstackable gear strictly stay at `1x`.
+
+#### 5. Instant Free Building & Free Crafting
+- **Instant Material-Free Building**: Placed blueprints (workbenches, walls, chests, etc.) complete immediately without materials, plus a **One-Click Build All Placed Blueprints** button.
+- **Free Workbench & Inventory Crafting / Repair / Upgrade**: Craft, repair, and upgrade tools, weapons, armor, and consumables with zero material cost (queue stations such as Spinning Wheel, Oven, and Grinder preserve vanilla rules).
+- **Optional Unlock All Recipes**: Toggle free mode on or off at any time to return seamlessly to vanilla survival.
+
+#### 6. Death Inventory Protection, Durability Shield & One-Click Backpack Recovery
+- **Keep Inventory on Death (Off by default)**: Retain all backpack items on death without spawning a dropped loot bag — applied in-place without triggering Custom Mode or locking Steam achievements, with lossless restore when toggled off.
+- **No Death Durability Penalty (Independent toggle, Off by default)**: Prevent equipped gear durability loss on death.
+- **One-Click Backpack Teleport Recovery** ([ADR-0002](./docs/adr/0002-teleport-lootbag-to-player-feet.md)):
+  - **Recover My Backpacks**: Automatically wakes unloaded distant death backpacks, strictly skips demolished building/chest loot bags and empty bags, and arranges your non-empty backpacks in a clean fan formation right in front of you.
+  - **Recover Team Backpacks**: In co-op, the host can teleport every online teammate's death backpacks directly to their own feet (offline players' bags are delivered to the host).
+
+---
+
+<a id="en-install"></a>
+
+### Compatibility & 3-Step Installation
+
+| Requirement | Supported |
+| :--- | :--- |
+| **Latest Mod Version** | `v1.1.2` |
+| **Game Version** | Steam **Grounded `v1.4.7`** |
+| **Operating System** | Windows 10 / Windows 11 (64-bit) |
+| **Graphics API** | DirectX 12 (default) & DirectX 11 (auto fallback) |
+| **Extra Runtimes** | None required (MSVC runtime statically linked `/MT`, RE-UE4SS bundled) |
+
+1. Download the latest portable archive **`GroundedQoL_v1.1.2.zip`** from the [GitHub Releases page](https://github.com/XinLinYu/grounded-toolkit-mod/releases/latest).
+2. In Steam, right-click **Grounded** → **Manage** → **Browse local files**, and open:
+   ```text
+   Grounded\Maine\Binaries\Win64\
+   ```
+   Verify that `Maine-Win64-Shipping.exe` is inside this folder.
+3. Extract **`dwmapi.dll`** and the **`ue4ss`** folder directly into `Win64\`, then launch Grounded normally via Steam.
+
+---
+
+<a id="en-hotkeys"></a>
+
+### Quick Start & Hotkeys
+
+Wait **2–3 seconds** after loading a save for the initial world scan to complete, then use the shortcuts anytime:
+
+| Shortcut | Action |
+| :--- | :--- |
+| **`Insert`** or **`F8`** | Open / close the in-game overlay menu (`Esc` also closes; cancels IME composition first) |
+| **`M`** | Open the native world map with live Milk Molars & tracked resources/creatures |
+| **Hover Map Pin + `G`** | Place a native 3D waypoint at the hovered pin (visible to all co-op teammates) |
+| **Hover Map Pin + `Ctrl + Left Click`** | Same as above — quick mouse shortcut for native 3D team waypoints |
+
+#### Overlay Menu Tabs
+1. **Core Multipliers & Free Mode (`核心倍率与免材设置`)**: Stack multiplier, player/enemy combat damage multipliers (`Base -> Live`), harvest & hauling multipliers, instant free build/craft, death protection, and one-click backpack recovery. All settings persist automatically.
+2. **M-Map Tracker (`“M” 地图追踪`)**: Toggle Milk Molars, Mega Milk Molars, SCA.B, collected molars, persistent pin labels, legend, icon scale, Unlock All Surveyors, and search the full catalog in English or Chinese.
+3. **Shortcuts & Co-op Guide (`快捷键与联机说明`)**: Quick hotkey reference, Hybrid IME candidate bar mode (`Auto / System Native / Built-in Self-Drawn`), and co-op host/client behavior notes.
+
+---
+
+<a id="en-coop"></a>
+
+### Multiplayer (Co-op Host & Client) Compatibility
+
+*Grounded* uses a host-authoritative co-op model. **Teammates can join your hosted session even without installing the mod:**
+
+| Feature | Host-Only Install (Unmodded Clients)? | Co-op Behavior |
+| :--- | :---: | :--- |
+| **Player & Enemy Damage Multipliers** | **Shared with entire team** | Host-authoritative (grayed out on clients); combat calculations run on host and apply team-wide |
+| **Harvest & Loot Multipliers** | **Shared with entire team** | Host resolves pickups, nodes, and creature drops so teammates receive multiplied yields |
+| **Instant Build & Build All Blueprints** | **Shared with entire team** | Host-controlled (grayed out on clients); blueprints placed by teammates also complete instantly |
+| **Keep Inventory & No Durability Penalty** | **Shared with entire team** | Host-controlled (grayed out on clients); protects the whole squad without locking achievements |
+| **One-Click Backpack Recovery** | **Host can recover team bags** | Host-controlled; "Recover Team Backpacks" teleports each online player's bags to their own feet |
+| **Map Waypoints & Resource Surveyor Heatmap** | **Shared with entire team** | Uses native multiplayer sync; visible directly on teammates' maps |
+| **Free Workbench / Inventory Crafting** | **Host only (clients need mod)** | Unmodded clients' Craft buttons stay disabled when missing mats; host can craft items for the team, or clients can install the same zip and toggle it |
+| **Item Stack Size Multiplier** | **Recommended for teammates** | Host and chests use expanded stacks, but unmodded clients' local UI caps manual splits at vanilla limits; installing the same zip with matching multiplier syncs cleanly |
+| **M-Map Molars & Custom Resource Tracker** | **Independent per client (Molars shared)** | Teammates who install the zip get their own independent tracker list (clients track full-map foliage plus synced nearby nodes/creatures/chests); Milk Molars & SCA.B sync natively across the team |
+
+> [!TIP]
+> **Co-op Tip:** Simply share `GroundedQoL_v1.1.2.zip` with your teammates and have them extract it into `Maine\Binaries\Win64\` for a fully synchronized stack size, free crafting, and independent M-Map radar experience.
+
+---
+
+<a id="en-faq"></a>
+
+### Frequently Asked Questions (FAQ)
+
+**Q1: Does this disable Steam achievements or risk a VAC/account ban?**  
+No. GroundedQoL modifies runtime settings in-place without switching your save to Custom Game mode, so Steam achievements remain 100% enabled. *Grounded* is a co-op survival game with no online anti-cheat.
+
+**Q2: Why don't Milk Molars appear immediately when I press `M` right after loading?**  
+After loading a save, the mod waits ~2.5 seconds for world actors to finish streaming before running the initial full-map scan. Wait 2–3 seconds and reopen `M`, or click **"立即刷新世界资源" (Refresh World Resources)** in the menu.
+
+**Q3: Nothing happens when I press `Insert` or `F8`.**  
+Ensure both `dwmapi.dll` and the `ue4ss` folder are placed directly inside `...\Grounded\Maine\Binaries\Win64\` (next to `Maine-Win64-Shipping.exe`), not in the game's root folder or an extra nested subfolder.
+
+**Q4: How do I cleanly uninstall? Will it affect my save files?**  
+Your save files are never altered or corrupted. Close the game and delete `dwmapi.dll` and the `ue4ss` folder from `Maine\Binaries\Win64\` to restore a 100% vanilla installation.
+
+---
+
+<a id="en-changelog"></a>
+
+### Changelog
+
+#### `v1.1.2` (Latest — Zero-Compounding Damage Baseline, Hot-Reload Snapshot & Host Authority)
+- **Eliminated Cross-Reload Damage Multiplier Compounding & Switch Restore Failure ([ADR-0001](./docs/adr/0001-in-place-gamemode-settings.md))**:
+  - Identified that built-in difficulties (Mild / Medium / Whoa!) share persistent Blueprint **CDOs** (e.g., `Default__BP_NormalModeSettings_C`) across save reloads. All 7 managed fields on `USurvivalGameModeSettings` now keep permanent process-lifetime CDO vanilla baselines and automatically restore previous CDOs on return to main menu, in-game difficulty switch, or toggle off.
+- **Process-Session Baseline Snapshot for UE4SS Hot-Reload Immunity**:
+  - The C++ overlay writes a unique process session (`data/session.json`) on startup and purges stale snapshots; Lua binds captured CDO and `UGlobalItemData` stack baselines to the session in `data/runtime_baselines.json`, preventing double-multiplication on `Ctrl+R` hot reloads while cleanly resetting on game restart.
+- **Host Authority Refinement & UI Improvements**:
+  - Clients skip mutating host-only CDOs (damage, instant build, death protection) with matching disabled controls and clear host-authority notices.
+  - Added clear `Base -> Live` damage readout, fixed `1.25x` preset label display, and added `0.5x / 0.75x / 1x / 1.5x / 2x` quick presets for enemy damage.
+- **Regression Suite Expanded to 38 Lua Cases (`L1–L37` incl. `L5a`) + DX12/DX11 C++ Tests**, alongside updated [GLOSSARY.md](./GLOSSARY.md) and ADRs.
+
+<details>
+<summary><strong>Earlier Releases (<code>v1.1.1</code> &amp; <code>v1.1.0</code>)</strong></summary>
+
+#### `v1.1.1` (Stability & Low-Level Hardening)
+- **Eliminated Long-Session Random Crashes ([ADR-0006](./docs/adr/0006-gamethread-only-lua-scheduler.md))**: Removed `LoopAsync` cross-thread scheduling to prevent UE4SS 4.x `m_hook_lua` stack races (`0xC0000005` / `0xC0000374`); migrated to 100% single-threaded `LoopInGameThreadWithDelay` execution.
+- **Fixed UE4SS 4.x `TSoftObjectPtr` Bestiary Parsing & Auto-Sanitized Dirty `trackedIds`**: Eliminated invalid pointer entries in `catalog.json` and auto-cleaned legacy dirty entries in `config.json` on both Lua and C++ sides.
+- **Bounded Anti-Dupe Caches & Zero-Overhead Hauling Early-Exit**; expanded Lua regression tests to 34 cases.
+
+#### `v1.1.0` (Initial Official Release)
+- **Adaptive DX12 / DX11 Dear ImGui Overlay** with full `Present`/`Present1`/`ResizeBuffers`/`ResizeBuffers1`/`CreateSwapChainForHwnd` resilience (HDR 10-bit PSO rebuild, SwapChain hot rebind, idle zero-overhead pass-through, flicker-free hardware cursor handoff, and window-thread hybrid Chinese IME — [ADR-0003](./docs/adr/0003-window-thread-hybrid-ime.md), [ADR-0004](./docs/adr/0004-idle-passthrough-cursor-and-ondemand-scan.md)).
+- **Live M-Map Milk Molar & Resource/Creature Radar** with independent co-op client tracking, hover elevation indicators, native 3D waypoints, and Resource Surveyor sync.
+- **Zero-Template-Pollution Pickup & Hauling Multiplier** with 4-layer anti-dupe ([ADR-0005](./docs/adr/0005-pickup-multiplier-and-transient-hauling-hook.md)), stack multiplier, combat damage, instant build/craft, death protection, and backpack recovery ([ADR-0002](./docs/adr/0002-teleport-lootbag-to-player-feet.md)).
+
+</details>
+
+---
+
+<a id="en-dev"></a>
+
+<details>
+<summary><strong>Developer Guide: Architecture, Build from Source &amp; Automated Regression Tests</strong></summary>
+
+#### Repository Structure
+```text
+.
+├── GLOSSARY.md                 # Domain glossary (vanilla baselines, host authority, pickup multiplier, etc.)
+├── docs/
+│   ├── adr/                    # Architecture Decision Records (ADR-0001 ~ ADR-0006)
+│   └── images/                 # Latest v1.1.2 feature showcase screenshots
+├── lua/
+│   ├── GroundedQoL/Scripts/    # UE4SS Lua logic layer (GameThread-only scheduler, CDO baseline guard, pickup/hauling hooks, map scanner)
+│   └── tests/                  # Offline Lua regression suite (38 test cases L1~L37 incl. L5a)
+├── overlay/
+│   ├── CMakeLists.txt          # CMake x64 Release build (statically linked /MT)
+│   ├── src/                    # C++ DX12/DX11 Dear ImGui overlay, hybrid IME & Slate FGeometry M-Map renderer
+│   └── tests/                  # Real DX12 / DX11 SwapChain automated regression test host
+├── third_party/                # Dear ImGui & MinHook (Git submodules) + nlohmann/json
+└── deploy.ps1                  # One-click Release x64 build, game deployment & portable zip packager
+```
+
+#### Build, Test & Deploy
+```bash
+git clone --recursive https://github.com/XinLinYu/grounded-toolkit-mod.git
+```
+Prerequisites: Visual Studio 2022 / 2026 (C++ Desktop workload + CMake), Windows 10/11 SDK, and RE-UE4SS compatible with Grounded `v1.4.7`.
+```powershell
+# Build Release x64, deploy to Grounded, and package dist/GroundedQoL_v1.1.2.zip
+powershell -ExecutionPolicy Bypass -File .\deploy.ps1 -GameDir "G:\SteamLibrary\steamapps\common\Grounded"
+
+# Run automated regression tests
+lua.exe .\lua\tests\lua_regression_test.lua
+.\overlay\build\Release\overlay_regression_test.exe dx12 .\overlay\build\Release\GroundedQoLOverlay.dll
+.\overlay\build\Release\overlay_regression_test.exe dx11 .\overlay\build\Release\GroundedQoLOverlay.dll
+```
+
+</details>
+
+### Acknowledgments, Contributing & License
+- Built on top of [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS), [Dear ImGui](https://github.com/ocornut/imgui), [MinHook](https://github.com/TsudaKageyu/minhook), and [nlohmann/json](https://github.com/nlohmann/json).
+- Found a bug or have a feature idea? Open an [Issue](https://github.com/XinLinYu/grounded-toolkit-mod/issues) or submit a Pull Request. If **GroundedQoL** made your backyard adventure smoother, consider giving the repo a ⭐!
+- Licensed under the [MIT License](./LICENSE).
+
+---
+
+<a id="chinese"></a>
+
+## 简体中文
+
+> **快速导航：** [核心功能](#zh-features) · [安装方法](#zh-install) · [快捷键与菜单](#zh-hotkeys) · [多人联机共享](#zh-coop) · [常见问题](#zh-faq) · [更新日志](#zh-changelog) · [开发者参考](#zh-dev) · [Back to English](#english)
 
 一款专为 Steam 版 **《禁闭求生 (Grounded)》** 打造的轻量级体验增强 Mod，内置**全中文游戏内悬浮菜单**与 **“M” 键大地图实时雷达**。
 
@@ -14,51 +296,55 @@
 
 ---
 
-## 核心功能介绍
+<a id="zh-features"></a>
 
-### 1. “M” 大地图乳牙全显 & 全图资源/生物实时雷达
+### 核心功能介绍
+
+#### 1. “M” 大地图乳牙全显 & 全图资源/生物实时雷达
 - **乳牙与高级乳牙开箱即用**：按 `M` 打开游戏原生大地图，地图上会自动标出所有**未采集的普通乳牙（亮蓝圆点）**与**高级乳牙（金色菱形）**；也可按需开启 SCA.B 配色显示，或灰显已采集的乳牙。
 - **全游戏资源、矿点与昆虫自由追踪**：在菜单中支持**简体中文 / 英文检索**与分类筛选（采集点/矿石、散落物品、生物/昆虫、全图可扫描资源、宝箱/原始科学点等），支持多选追踪，自动分配高对比度配色并在地图右侧展示图例与数量统计。
 - **动态追踪、击杀/采集即消点、重生自动复现**：
   - 徘徊移动中的昆虫（如狼蛛、黑寡妇、瓢虫等）会在大地图上实时跟随更新位置；
   - 采集乳牙、挖掉矿点、摘走资源或击杀昆虫后，对应标记会自动从地图上消失；
   - 只要不是一次性收集品，资源点或昆虫在游戏内刷新重生后，标记会自动重新打回地图上。
-- **悬停距离 & 上下高度差提示**：在 M 地图上将鼠标移到任意标点上，会弹出提示卡片，显示中文名称、与你的直线距离，以及 **`↑ 上方` / `↓ 地下/下方` / `≈ 同高度`** 高度差——找地下洞穴、树根或高处的乳牙特别省心。
+- **悬停距离 & 上下高度差提示**：在 M 地图上将鼠标移到任意标点上，会弹出提示卡片，显示中文名称、与你的直线距离，以及 **`上方` / `地下/下方` / `同高度`** 高度差——找地下洞穴、树根或高处的乳牙特别省心。
 - **一键放原版全队路标 & 联动原版扫描仪**：
   - 悬停在任意标点上按 **`G` 键** 或 **`Ctrl + 左键`**，可直接在该坐标放置游戏原版 3D 路标，导航清晰且联机队友也能看到；
   - 菜单中支持**一键解锁全图原版资源扫描仪**，点击列表右侧的 **`[原版热区(全队)]`** 还能把对应物品的原版红色热区同步给全队。
 - **顺滑贴合原版地图**：拖拽移动与缩放地图时，标点会以游戏原生帧率同步贴合，自动适配 1080P / 2K / 4K 与窗口/全屏模式。
 
-### 2. 物品堆叠上限倍率（背包 & 箱子通用）
+#### 2. 物品堆叠上限倍率（背包 & 箱子通用）
 - 支持自由调节 **`1x ~ 50x`**（内置 `1x / 5x / 10x / 20x / 50x` 快捷档位，默认 **`10x`**），大幅减少背包与储物箱被同类物品占满的困扰。
 - **装备防误合保护**：自动跳过武器、防具、工具等原版堆叠上限为 `1` 的单件装备，避免耐久度或强化属性出现异常。
 
-### 3. 战斗伤害倍率自由微调
+#### 3. 战斗伤害倍率自由微调
 - 支持以当前存档的**难度原版基准**为底数，按比例独立调节**玩家伤害倍率（`0.5x ~ 10.0x`，内置 `1x / 1.25x / 1.5x / 2x / 3x / 5x` 快捷档位，默认 `1.5x`）**与**怪物伤害倍率（`0.2x ~ 3.0x`，内置 `0.5x / 0.75x / 1x / 1.5x / 2x` 快捷档位，默认 `1.0x`）**。
 - 菜单实时展示「**原版基准 -> 实时生效**」对照数值，并内置进程级常驻 CDO 基准锁定与离图/切难度无损还原机制（见 [ADR-0001](./docs/adr/0001-in-place-gamemode-settings.md)），跨多次读档或热重载均严格零复利，**不会触发自定义模式，不影响 Steam 成就**。
 
-### 4. 采集入包与肩扛搬运数量倍率
-- 支持自由调节 **`1x ~ 20x`**（默认 **`3x`**），采用**「地上 1 倍爆出、入包前同步乘倍率」**架构（见 [ADR-0005](./docs/adr/0005-pickup-multiplier-and-transient-hauling-hook.md)）：
+#### 4. 采集入包与肩扛搬运数量倍率
+- 支持自由调节 **`1x ~ 20x`**（内置 `1x / 2x / 3x / 5x / 10x` 快捷档位，默认 **`3x`**），采用**「地上 1 倍爆出、入包前同步乘倍率」**架构（见 [ADR-0005](./docs/adr/0005-pickup-multiplier-and-transient-hauling-hook.md)）：
   - 锤橡果、砍植物、挖黏土/虫、击杀昆虫时，地上爆出保持原版 1 倍清爽不卡顿，按 `E` 拾取进背包、空手自动装备、手持同类叠加或搜刮虫尸直入背包时，**首次采集即与左下角 HUD 播报同步生效**；
   - 支持**野生昆虫掉落物**与**易腐昆虫生肉**（如幼虫肉、蚜虫肉、象鼻虫肉等，自动按空槽补发副本）；
   - 可选同步作用于**草板 / 杂草茎等肩扛搬运物**（仅砍倒瞬间瞬时缩放并立刻还原原版值，单株总计封顶 12 根且绝不削减原版掉落，零模板污染）以及**地面天然散落物直拾**（树枝、植物纤维、鹅卵石、小蘑菇等）；
   - 内置四重防刷拦截：玩家丢弃/投掷物、射出回收的箭矢、拆毁建筑/取消蓝图返还物、储物箱/烤肉架/晾干架交互拿取、制作产出与不可堆叠武器/防具/工具一律严格保持 1 倍。
 
-### 5. 无材料秒建 & 工作台免费制作
+#### 5. 无材料秒建 & 工作台免费制作
 - **建造无需材料立刻建成**：开启后，放置工作台、墙体、箱子等任意建筑蓝图会直接建成，无需收集材料；另提供**“一键建成已放置的未完工蓝图”**按钮，可瞬间补完之前摆好的建筑虚影。
-- **工作台 / 背包免费制作工具与道具**：开启后，在工作台和背包中合成工具、武器、装备或消耗品均无需消耗任何材料，立刻制作完成。
+- **工作台 / 背包免费制作工具与道具**：开启后，在工作台和背包中合成、修理与升级武器防具均无需消耗任何材料（纺车/烤炉/研磨机等队列加工台保持原版规则），立刻制作完成。
 - **可选解锁全部配方**：支持随时一键全开或一键关闭无材料模式，玩腻了随时切回原版生存体验。
 
-### 6. 死亡背包保留、耐久保护与一键找回背包
+#### 6. 死亡背包保留、耐久保护与一键找回背包
 - **死亡背包保留（默认关闭，按需开启）**：开启后，玩家死亡时**背包内全部物品均完整保留在身上，不生成掉落背包**；直接原地覆写运行时游戏模式设置，**绝不切换存档为自定义模式，不影响 Steam 成就**，关闭开关即无损还原原版难度规则。
 - **独立可选：免除死亡装备耐久惩罚（默认关闭）**：可按需单独开启，免除死亡时已穿戴装备扣除耐久的原版惩罚。
-- **一键找回掉落背包（瞬移到脚边）**：
+- **一键找回掉落背包（瞬移到脚边，见 [ADR-0002](./docs/adr/0002-teleport-lootbag-to-player-feet.md)）**：
   - **一键找回我的背包**：自动唤醒远距离尚未流式加载的掉落背包，严格排除建筑/储物箱拆毁产生的战利品袋与已空背包，将属于你的全部非空掉落背包在**你正前方地面以小扇形错开摆放**（防碰撞弹飞），按 `E` 即可当场拾取；
   - **找回全队背包（各回本人脚边）**：多人联机时由房主一键把每位在线队友的掉落背包瞬移到各自正前方地面（离线玩家的背包自动送至房主脚边方便代收）。
 
 ---
 
-## 适用版本与安装方法
+<a id="zh-install"></a>
+
+### 适用版本与安装方法
 
 - **当前最新版本**：`v1.1.2`（适配 Steam 版 Grounded `v1.4.7`，兼容 DirectX 12 与 DirectX 11，支持 Windows 10 / 11 64 位）。
 - **安装步骤（3 步完成，无需额外运行库）**：
@@ -73,25 +359,29 @@
 
 ---
 
-## 快速上手与快捷键
+<a id="zh-hotkeys"></a>
+
+### 快速上手与快捷键
 
 进入存档后等待约 **2~3 秒**，插件会自动完成全图乳牙与资源目录加载，之后即可随时使用：
 
 | 操作 / 快捷键 | 功能说明 |
 | :--- | :--- |
-| **`Insert`** 或 **`F8`** | 随时打开 / 关闭中文工具箱悬浮菜单（按 `Esc` 也可关闭菜单） |
+| **`Insert`** 或 **`F8`** | 随时打开 / 关闭中文工具箱悬浮菜单（按 `Esc` 也可关闭菜单，组词期优先取消组词） |
 | **`M`** | 打开游戏原生大地图，自动渲染普通乳牙、高级乳牙与你勾选的追踪资源 |
 | **大地图悬停 + `G` 键** | 在鼠标悬停的标点处一键放置游戏原版 3D 路标（全队可见） |
 | **大地图悬停 + `Ctrl + 左键`** | 同上，鼠标流快捷放置原版 3D 路标 |
 
-### 菜单页签说明
+#### 菜单页签说明
 1. **核心倍率与免材设置**：调整物品堆叠倍率、玩家/怪物伤害倍率、采集数量倍率、无材料秒建与免费制作，以及**死亡背包保留、免除死亡耐久惩罚与一键找回背包**。所有配置修改会自动保存，下次进游戏直接沿用。
 2. **“M” 地图追踪（乳牙 & 全资源）**：开关普通乳牙、高级乳牙、SCA.B 配色、图标大小与常驻标签；下方搜索框已完整支持 **Windows 微软拼音 / 搜狗 / 微信 / 小狼毫等中文输入法及候选字展示**（支持中英文混合检索，如 `薄荷`、`狼蛛`、`橡果`、`石英`、`树液`），勾选追踪或点右侧 `原版热区(全队)` 即可调用游戏原版扫描仪。
 3. **快捷键与联机说明**：游戏内随时查阅操作提示、切换**输入法候选框模式**（`自动 / 强制系统原生 / 强制内置自绘`）以及查看联机注意事项。
 
 ---
 
-## 多人联机（房主模式）共享说明
+<a id="zh-coop"></a>
+
+### 多人联机（房主模式）共享说明
 
 《禁闭求生》联机采用房主主机权威机制，**哪怕队友完全不装本 Mod 也能正常进你的房间**，各项功能的联机共享情况如下：
 
@@ -107,11 +397,14 @@
 | **物品堆叠上限倍率** | **建议队友一起安装** | 主机与箱子按大堆叠生效，但未装 Mod 的队友手动拖拽拆分时，本地 UI 仍按原版上限截断；队友解压压缩包并设成相同倍率即可完美同步 |
 | **M 地图乳牙与独立追踪标点 / 菜单** | **各自独立追踪（乳牙共享）** | 队友解压压缩包即可各自独立勾选并仅在本机 M 地图显示追踪标点（客机自动追踪全图植被及周边已同步的采集点/生物/宝箱，主客机互不共享）；乳牙/高级乳牙/SCA.B 由游戏原生全队共享同步 |
 
+> [!TIP]
 > **联机小贴士**：只需把下载的 `GroundedQoL_v1.1.2.zip` 直接发给队友，让队友解压到自己的 `Maine\Binaries\Win64\` 目录下，双方即可享受到完全一致的大堆叠、免费制作与全图实时追踪体验。
 
 ---
 
-## 常见问题（FAQ）
+<a id="zh-faq"></a>
+
+### 常见问题（FAQ）
 
 **Q1：会影响 Steam 成就解锁或导致封号吗？**  
 不会。本插件完全不把存档切换为“自定义模式”，Steam 成就正常解锁；《Grounded》为合作生存游戏且无在线反作弊系统，正常与好友联机使用即可。
@@ -130,67 +423,55 @@
 
 ---
 
-## 更新日志
+<a id="zh-changelog"></a>
 
-### `v1.1.2`（伤害倍率复利根治、热重载基准保护与房主权威收口 / 最新）
+### 更新日志
+
+#### `v1.1.2`（伤害倍率复利根治、热重载基准保护与房主权威收口 / 最新）
 - **彻底根治跨读档伤害倍率复利暴增与开关还原失效（[ADR-0001](./docs/adr/0001-in-place-gamemode-settings.md)）**：
-  - 查明《Grounded》内建难度（简易 / 中等 / 哇哦）的 `SurvivalModeManagerComponent.GameModeSettings` 指向跨存档常驻内存的蓝图 **CDO**（如 `Default__BP_NormalModeSettings_C`），旧版在切存档/退回主菜单时清空原版基准缓存会导致已放大过的伤害倍率被反复当成原版基准继续复利叠乘（例如多次读档后暴增至 `17x ~ 34x`、拉低滑块仍秒杀昆虫），且开启无材料秒建/免费制作/死亡保护后读档会导致关闭开关无法还原；
-  - 将 `USurvivalGameModeSettings` 全部 **7 个受管字段**（玩家/怪物伤害倍率、无材料秒建、免费制作、解锁全部配方、死亡背包保留、死亡耐久惩罚）统一改为「常驻蓝图 CDO 原版基准进程内永不清空 + 非 CDO 临时实例按完整对象名独立管理」，并在**退回主菜单、暂停菜单在线切换难度或关闭开关**时主动无损还原旧 CDO，彻底杜绝跨存档串味与复利。
+  - 查明《Grounded》内建难度（简易 / 中等 / 哇哦）的 `SurvivalModeManagerComponent.GameModeSettings` 指向跨存档常驻内存的蓝图 **CDO**（如 `Default__BP_NormalModeSettings_C`），将 `USurvivalGameModeSettings` 全部 **7 个受管字段**统一改为「常驻蓝图 CDO 原版基准进程内永不清空 + 非 CDO 临时实例按完整对象名独立管理」，并在退回主菜单、暂停菜单在线切难度或关闭开关时主动无损还原旧 CDO，彻底杜绝跨存档串味与复利。
 - **进程会话级基准快照防 UE4SS 热重载二次叠乘**：
-  - C++ 悬浮层在每次游戏进程启动时写出唯一进程会话 `data/session.json` 并自动清理上一进程残留快照；Lua 层将首次采集的 `USurvivalGameModeSettings` CDO 基准与 `UGlobalItemData` 堆叠基准绑定当前会话写入 `data/runtime_baselines.json`，同一进程内触发 UE4SS 热重载（`Ctrl+R`）时自动复原首次原版基准，重启游戏后自动作废重采。
+  - C++ 悬浮层在每次游戏进程启动时写出唯一进程会话 `data/session.json` 并自动清理过期快照；Lua 层将首次采集的 CDO 与 `UGlobalItemData` 堆叠基准绑定会话写入 `data/runtime_baselines.json`，同一进程触发 UE4SS 热重载（`Ctrl+R`）时自动复原首次原版基准，重启游戏自动作废重采。
 - **房主权威收口与悬浮菜单体验优化**：
-  - 联机客机端跳过覆写本地伤害倍率、无材料秒建与死亡保护 CDO（仅保留免费制作/解锁配方这类客机点亮工作台按钮所需的本地标志），菜单同步置灰客机伤害控件与秒建复选框并给出统一房主权威提示；
-  - 房主端实时状态行改为清晰对照展示 `玩家 原版 X.XXx -> 实时 Y.YYx | 怪物 原版 X.XXx -> 实时 Y.YYx`；修复玩家伤害快捷按钮 `1.25x` 误显示为 `1.2x` 的格式瑕疵，并为怪物伤害倍率补充 `0.5x / 0.75x / 1x / 1.5x / 2x` 一键快捷档位。
-- **领域文档与全量回归测试扩容至 38 项 Lua 用例（`L1 ~ L37` 含 `L5a`）**：
-  - 同步更新 [GLOSSARY.md](./GLOSSARY.md) 与 [ADR-0001](./docs/adr/0001-in-place-gamemode-settings.md)，新增蓝图 CDO 跨 5 次读档零复利、7 字段开关还原、局内在线切难度自动还原旧 CDO、联机客机权限隔离、同进程热重载双免疫（CDO + 堆叠）与重启作废重采等回归测试，并在 DX12 C++ 测试中校验 `session.json` 生成与过期快照清理。
+  - 联机客机端跳过覆写本地伤害倍率、无材料秒建与死亡保护 CDO，菜单同步置灰客机受限控件并给出统一房主权威提示；
+  - 房主端实时状态行清晰展示 `玩家 原版 X.XXx -> 实时 Y.YYx | 怪物 原版 X.XXx -> 实时 Y.YYx`；修复玩家伤害 `1.25x` 快捷按钮显示格式，并为怪物伤害补充 `0.5x / 0.75x / 1x / 1.5x / 2x` 快捷档位。
+- **领域文档与全量回归测试扩容至 38 项 Lua 用例（`L1 ~ L37` 含 `L5a`）**，同步更新 [GLOSSARY.md](./GLOSSARY.md) 与 [ADR-0001](./docs/adr/0001-in-place-gamemode-settings.md)，并在 DX12 C++ 测试中校验 `session.json` 与过期快照清理。
 
-### `v1.1.1`（稳定性与底层修复）
-- **根治长时间游玩/高频交互下的随机闪退（[ADR-0006](./docs/adr/0006-gamethread-only-lua-scheduler.md)）**：
-  - 彻底移除后台异步线程 `LoopAsync` + 周期跨线程 `ExecuteInGameThread`，杜绝 UE4SS 4.x 后台线程与主线程 `RegisterHook` 并发读写同一个 `m_hook_lua` 栈引发的访问违例（`0xC0000005`）与堆损坏（`0xC0000374`）；
-  - 改为启动期唯一一次 `ExecuteInGameThread` 引导并在 UE 游戏主线程上串行注册全部原生 Hook 与 `LoopInGameThreadWithDelay(100, ...)` 主线程调度器，运行期 100% 单线程执行，零功能改动、零跨线程竞争。
-- **修复 UE4SS 4.x 生物图鉴软类指针解析与历史脏配置自动清洗**：
-  - 优先使用 `TSoftObjectPtrUserdata:GetObjectID():GetAssetPathName():ToString()` 解析 `BestiaryTable` 与远距 `ULootBagLODActor` 蓝图类名，彻底消除 `catalog.json` 中出现 `TSoftObjectPtrUserdata: 0x...` 无效生物条目；
-  - 在 Lua 与 C++ 悬浮层启动读取 `config.json` 时双向自动清理旧版残留的损坏 `trackedIds` 指针条目并落盘修复。
-- **防刷缓存有界化与搬运 Hook 零开销早退**：
-  - 为丢弃物防刷黑名单与植被直拾地址缓存增加有界 TTL 与 512 上限淘汰，防止超长时间存档地址复用误拦截或表膨胀；关闭搬运倍率时 `SpawnLoot` / `OnDeath` / `OnDamaged` 走纯 Lua 零 UObject 早退。
-- **回归测试扩容至 34 项 Lua 用例（`L1 ~ L33` 含 `L5a`）**，新增纯 GameThread 静态/运行时红线守卫、`TSoftObjectPtr` 解析、`trackedIds` 清洗、缓存 TTL 与搬运早退校验。
+<details>
+<summary><strong>历史版本更新日志（<code>v1.1.1</code> &amp; <code>v1.1.0</code>）</strong></summary>
 
-### `v1.1.0`（首个正式版）
-- **DX12 / DX11 全中文游戏内悬浮菜单与高鲁棒性渲染（[ADR-0003](./docs/adr/0003-window-thread-hybrid-ime.md) / [ADR-0004](./docs/adr/0004-idle-passthrough-cursor-and-ondemand-scan.md)）**：
-  - 完整挂钩 `Present`、`Present1`、`ResizeBuffers`、`IDXGISwapChain3::ResizeBuffers1` 与 `CreateSwapChainForHwnd`，支持 10-bit/HDR 格式（`R10G10B10A2_UNORM`）或缓冲数切换时自动重建 `ImGui_ImplDX12` PSO、同窗口 SwapChain 重建自动热重绑、失活后缓冲自动校验重建及窗口缩小视口回拉钳制，彻底杜绝进图后“只出鼠标不见菜单”；
-  - 菜单关闭、M 地图关闭且开场提示消失后走空闲零开销直通路径；菜单打开期间通过条件 MinHook 托管单一系统原生硬件光标并临时解锁 `ClipCursor`，全程零闪烁且关闭瞬间精确归还 UE4；
-  - 窗口主线程按需解绑 UE4 TSF 禁用文档管理器并恢复 Windows 微软拼音/搜狗/微信等中文输入法，支持窗口原生候选框 + 独占全屏/强制模式下最顶层前景自绘候选条（零抢焦鼠标点选 + 组词期 `Esc` 防误关）。
-- **“M” 大地图乳牙全显 & 全图资源/生物实时雷达（含联机客机独立追踪）**：
-  - 零延迟贴合原版地图的普通乳牙、高级乳牙、SCA.B 配色与全游戏资源/采集点/昆虫动态追踪，悬停显示距离与 `↑ 上方 / ↓ 下方 / ≈ 同高度` 高度差，支持 `G` / `Ctrl+左键` 放原版全队 3D 路标与一键解锁/联动原版资源扫描仪；
-  - 多人联机客机端集成静态图鉴（`BestiaryTable` / `HarvestNodesTable`）+ 全图植被 + 同步范围内实体的本地多源扫描，主客机追踪列表各自独立互不干扰，乳牙全队共享。
-- **采集入包与肩扛搬运数量倍率（零模板污染 + 四重防刷，[ADR-0005](./docs/adr/0005-pickup-multiplier-and-transient-hauling-hook.md)）**：
-  - 采用「地上 1 倍爆出、入包前同步乘倍率」方案，零修改蓝图 CDO / `GEN_VARIABLE` / `FoliageMappings`，彻底杜绝复利暴增与满地卡顿；
-  - 全覆盖常规入包（`AddItem` Pre-Hook 预加使**首次采集即与 HUD 播报同步走倍率**，满包拒收自动回滚）、空手自动装备（`ServerEquipItem`）、手持同类叠加（`ClientOnItemAdded` + 客机兜底）、死虫摸尸及超堆叠自动溢出；
-  - 精准放行野生昆虫掉落物（`ASurvivalCreature` 的 `DroppedByActor`）并支持易腐昆虫生肉按空槽补发副本，修复蓝图脚本钩子 `Building:BlueprintDropItems` 深度泄漏与投掷武器通配符误拦问题；
-  - 草板/杂草茎等肩扛搬运物采用 `SpawnLoot` / `OnDeath` / `OnDamaged` 三入口瞬时 Pre/Post 缩放还原（单株总计封顶 12 根且绝不削减原版掉落）；玩家丢弃/投掷/箭矢、拆建返还、箱子/烤肉架/晾干架拿取、合成产出与单件武器/防具/工具严格保持 1 倍。
-- **堆叠上限、战斗伤害、无材料秒建/免费制作与死亡保护（100% 保留 Steam 成就，[ADR-0001](./docs/adr/0001-in-place-gamemode-settings.md) / [ADR-0002](./docs/adr/0002-teleport-lootbag-to-player-feet.md)）**：
-  - 物品堆叠上限 `1x ~ 50x`（自动保护单件装备）、玩家/怪物伤害独立倍率、无材料秒建 + 一键建成未完工蓝图、工作台/背包免费制作（无损还原）、可选解锁全部配方；
-  - 死亡背包保留、独立免除死亡耐久惩罚，以及一键找回我的背包/全队背包（四重只读零唤醒过滤，绝不误唤醒未加载实验室宝箱，多背包扇形错开落地并联机同步）。
-- **IPC 队列可靠性与全量自动化回归测试**：
-  - 跨重启会话隔离（`session` + `actions` 批量队列 + 原子重命名认领），彻底杜绝并发竞态丢单或跨重启误裁剪；
-  - 配备 29 项 Lua 全场景回归用例（`L1 ~ L28` 含 `L5a`）与真实 DX12 / DX11 SwapChain 自动化回归测试套件。
+#### `v1.1.1`（稳定性与底层修复）
+- **根治长时间游玩/高频交互下的随机闪退（[ADR-0006](./docs/adr/0006-gamethread-only-lua-scheduler.md)）**：彻底移除后台异步线程 `LoopAsync` + 周期跨线程 `ExecuteInGameThread`，杜绝 UE4SS 4.x `m_hook_lua` 跨线程踩栈（`0xC0000005` / `0xC0000374`），全面迁移至 `LoopInGameThreadWithDelay` 纯游戏主线程调度。
+- **修复 UE4SS 4.x 生物图鉴 `TSoftObjectPtr` 软类指针解析与历史脏配置自动清洗**：彻底消除 `catalog.json` 无效指针条目，并在 Lua 与 C++ 双向自动清理旧版损坏的 `trackedIds`。
+- **防刷缓存有界化与搬运 Hook 零开销早退**；Lua 回归测试扩容至 34 项。
+
+#### `v1.1.0`（首个正式版）
+- **DX12 / DX11 全中文游戏内悬浮菜单与高鲁棒性渲染（[ADR-0003](./docs/adr/0003-window-thread-hybrid-ime.md) / [ADR-0004](./docs/adr/0004-idle-passthrough-cursor-and-ondemand-scan.md)）**：完整挂钩 `Present` / `Present1` / `ResizeBuffers` / `ResizeBuffers1` / `CreateSwapChainForHwnd`，支持 HDR 10-bit PSO 重建、SwapChain 热重绑、空闲零开销直通、无闪烁单一硬件光标托管与窗口主线程混合中文输入法。
+- **“M” 大地图乳牙全显 & 全图资源/生物实时雷达（含联机客机独立追踪）**：原生 Slate `FGeometry` 零延迟贴合、悬停距离与高度差、全队 3D 原版路标与资源扫描仪联动。
+- **采集入包与肩扛搬运倍率（零模板污染 + 四重防刷，[ADR-0005](./docs/adr/0005-pickup-multiplier-and-transient-hauling-hook.md)）**、堆叠/战斗伤害/无材料秒建免费制作/死亡保护与一键找包（[ADR-0002](./docs/adr/0002-teleport-lootbag-to-player-feet.md)）。
+
+</details>
 
 ---
+
+<a id="zh-dev"></a>
 
 <details>
 <summary><strong>开发者参考：项目结构、源码编译与回归测试</strong></summary>
 
-### 目录结构
+#### 目录结构
 ```text
 .
 ├── GLOSSARY.md                 # 领域术语表（统一难度原版基准、战斗伤害倍率、死亡保护、掉落背包、房主权威、采集入包倍率与独立追踪定义）
-├── docs/adr/                   # 架构决策记录（ADR-0001~0006：原地保成就与 CDO 防污染 / 唤醒找包 / 混合顶层 IME / 空闲直通与光标 API 接管 / 入包倍率与瞬时搬运 Hook / 纯 GameThread 单线程调度）
+├── docs/
+│   ├── adr/                    # 架构决策记录（ADR-0001~0006）
+│   └── images/                 # 最新版本 v1.1.2 各功能界面截图
 ├── lua/
 │   ├── GroundedQoL/Scripts/
 │   │   ├── main.lua            # UE4SS Lua 逻辑层（纯 GameThread 调度、CDO 基准防污染与会话快照、入包倍率、搬运瞬时缩放、死亡保护与客机多源地图扫描）
 │   │   └── json.lua            # 轻量级 JSON 编解码库
 │   └── tests/
-│       └── lua_regression_test.lua  # Lua 逻辑层全场景离线自动化回归测试套件（38 项用例 L1~L37，含 CDO 跨读档零复利、热重载会话快照、纯主线程调度红线与防刷校验）
+│       └── lua_regression_test.lua  # Lua 逻辑层全场景离线自动化回归测试套件（38 项用例 L1~L37 含 L5a）
 ├── overlay/
 │   ├── CMakeLists.txt          # CMake 构建配置（静态链接 MSVC 运行时 /MT）
 │   ├── src/                    # C++ DX12/DX11 双后端 Dear ImGui 悬浮菜单与 M 地图投影渲染
@@ -199,7 +480,7 @@
 └── deploy.ps1                  # 一键编译 Release x64、部署到游戏目录并打包联机绿色压缩包
 ```
 
-### 从源码编译、测试与部署
+#### 从源码编译、测试与部署
 1. 克隆仓库（含子模块）：
    ```bash
    git clone --recursive https://github.com/XinLinYu/grounded-toolkit-mod.git
@@ -221,12 +502,14 @@
 
 </details>
 
----
-
-## 致谢
+### 致谢、反馈与开源协议
 
 本项目基于以下优秀开源项目构建，特此致谢：
 - [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS)
 - [Dear ImGui](https://github.com/ocornut/imgui)
 - [MinHook](https://github.com/TsudaKageyu/minhook)
 - [nlohmann/json](https://github.com/nlohmann/json)
+
+欢迎通过 [Issues](https://github.com/XinLinYu/grounded-toolkit-mod/issues) 反馈问题或提出新功能建议。如果 **GroundedQoL** 提升了你的后院生存体验，欢迎点亮一颗 ⭐ 支持！
+
+本项目基于 [MIT 协议](./LICENSE) 开源。
