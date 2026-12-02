@@ -1106,22 +1106,21 @@ static int RunDx11Test(const std::wstring& dllPath) {
         const auto frames = [&] {
             for (int i = 0; i < 3; ++i) { swap->Present(0, 0); Sleep(16); }
         };
-        const auto setStatusEx = [&](bool inWorld, bool isHost, bool withTeammate) {
+        const auto setStatusEx = [&](bool inWorld, bool isHost, const char* teammatesJson, int ngPlusLevel = 0) {
             std::ofstream st(dataDir + L"\\status.json", std::ios::binary | std::ios::trunc);
             st << "{\"inWorld\":" << (inWorld ? "true" : "false")
                << ",\"isHost\":" << (isHost ? "true" : "false")
                << ",\"spentMilkMolars\":15,\"remainingMilkMolars\":5"
                << ",\"spentMegaMolars\":6,\"remainingMegaMolars\":4"
-               << ",\"newGamePlusLevel\":0,\"onlineTeammates\":[";
-            if (withTeammate) {
-                st << "{\"key\":\"pid:42\",\"name\":\"Alex\",\"spentMilkMolars\":8,\"remainingMilkMolars\":7}";
-            }
-            st << "]}";
+               << ",\"newGamePlusLevel\":" << ngPlusLevel
+               << ",\"onlineTeammates\":[" << (teammatesJson ? teammatesJson : "") << "]}";
             st.close();
             Sleep(450);
             PumpMessages();
             frames();
         };
+        const char* mateAlexJson = "{\"key\":\"pid:42\",\"name\":\"Alex\",\"spentMilkMolars\":8,\"remainingMilkMolars\":7}";
+        const char* mateBellaJson = "{\"key\":\"pid:77\",\"name\":\"Bella\",\"spentMilkMolars\":5,\"remainingMilkMolars\":10}";
         const auto scrollCoreBottom = [&] {
             const LPARAM center = MAKELPARAM(500, 400);
             SendMessageW(hwnd, WM_MOUSEMOVE, 0, center);
@@ -1151,7 +1150,7 @@ static int RunDx11Test(const std::wstring& dllPath) {
         };
 
         // 1) 房主在存档中（带 1 名在线队友）：滚到底部，先验证第 6 项突变双按钮
-        setStatusEx(true, true, true);
+        setStatusEx(true, true, mateAlexJson);
         scrollCoreBottom();
         std::string myAct, allAct;
         for (int y = 400; y <= 680 && myAct.find("unlock_my_perks_max") == std::string::npos; y += 12) {
@@ -1166,8 +1165,8 @@ static int RunDx11Test(const std::wstring& dllPath) {
             return 69;
         }
 
-        // 2) 第 7 项乳牙返还：验证首次点击进入 3 秒防误触确认（零写盘），二次点击立刻落盘对应动作
-        auto verifyTwoClickAction = [&](int x, int yStart, int yEnd, const char* expectedType, const char* expectedPayload) -> bool {
+        // 2) 第 7 项乳牙返还：验证首次点击进入 3 秒防误触确认（零写盘），二次点击立刻落盘对应动作，并记录精确按钮 Y 坐标
+        auto verifyTwoClickAction = [&](int x, int yStart, int yEnd, const char* expectedType, const char* expectedPayload, int& hitYOut) -> bool {
             for (int y = yStart; y <= yEnd; y += 10) {
                 std::string firstAct;
                 const std::string secondAct = doubleClickAt(x, y, firstAct);
@@ -1182,6 +1181,7 @@ static int RunDx11Test(const std::wstring& dllPath) {
                                     expectedType, expectedPayload, secondAct.c_str());
                         return false;
                     }
+                    hitYOut = y;
                     return true;
                 }
             }
@@ -1190,16 +1190,61 @@ static int RunDx11Test(const std::wstring& dllPath) {
             return false;
         };
 
-        if (!verifyTwoClickAction(308, 500, 660, "refund_my_milk_molars", nullptr) ||
-            !verifyTwoClickAction(436, 500, 660, "refund_all_milk_molars", nullptr) ||
-            !verifyTwoClickAction(564, 500, 660, "refund_party_mega_molars", nullptr) ||
-            !verifyTwoClickAction(610, 530, 685, "refund_player_milk_molars", "pid:42")) {
+        int myMolarY = 0, allMolarY = 0, megaMolarY = 0, mateMolarY = 0;
+        if (!verifyTwoClickAction(308, 500, 660, "refund_my_milk_molars", nullptr, myMolarY) ||
+            !verifyTwoClickAction(436, 500, 660, "refund_all_milk_molars", nullptr, allMolarY) ||
+            !verifyTwoClickAction(564, 500, 660, "refund_party_mega_molars", nullptr, megaMolarY) ||
+            !verifyTwoClickAction(610, 530, 685, "refund_player_milk_molars", "pid:42", mateMolarY)) {
             return 71;
+        }
+
+        // 2b) 交叉切按钮解除确认：先单击按钮 1（进入确认态），紧接着单击按钮 2（必须解除按钮 1 并让按钮 2 首次武装、零落盘），再点按钮 2 才落盘
+        {
+            const std::string arm1 = clickAt(308, myMolarY);
+            // 按钮 1 武装后文案变宽约 65px（x=248..433），按钮 2 居中于约 x=500；点中按钮 2 后按钮 1 归位、按钮 2 武装并居中于约 x=436
+            const std::string crossClick = clickAt(500, allMolarY);
+            const std::string confirm2 = clickAt(436, allMolarY);
+            if (!arm1.empty() || !crossClick.empty() || confirm2.find("refund_all_milk_molars") == std::string::npos) {
+                std::printf("[FAIL] Cross-button confirm disarm check failed! arm1=%s cross=%s confirm2=%s\n",
+                            arm1.c_str(), crossClick.c_str(), confirm2.c_str());
+                return 72;
+            }
+        }
+
+        // 2c) 3 秒确认窗超时自动失效：单击按钮 1 武装后等待 3150ms (> 3000ms)，再次单击必须重新武装而非直接执行，再点一次才执行
+        {
+            const std::string arm1 = clickAt(308, myMolarY);
+            Sleep(3150);
+            frames();
+            const std::string afterTimeoutClick = clickAt(308, myMolarY);
+            const std::string confirmAfterReArm = clickAt(308, myMolarY);
+            if (!arm1.empty() || !afterTimeoutClick.empty() ||
+                confirmAfterReArm.find("refund_my_milk_molars") == std::string::npos) {
+                std::printf("[FAIL] 3s confirm timeout expiration check failed! arm1=%s afterTimeout=%s confirm=%s\n",
+                            arm1.c_str(), afterTimeoutClick.c_str(), confirmAfterReArm.c_str());
+                return 73;
+            }
+        }
+
+        // 2d) 队友变动自动解除确认 + NG+ 状态文案冒烟：先武装 Alex(pid:42)，随后切换为 Bella(pid:77) + NG+2，单击严禁直接发 pid:77，再点一次才发 pid:77
+        {
+            const std::string armAlex = clickAt(610, mateMolarY);
+            setStatusEx(true, true, mateBellaJson, 2);
+            scrollCoreBottom();
+            const std::string firstBella = clickAt(610, mateMolarY);
+            const std::string secondBella = clickAt(610, mateMolarY);
+            if (!armAlex.empty() || !firstBella.empty() ||
+                secondBella.find("refund_player_milk_molars") == std::string::npos ||
+                secondBella.find("pid:77") == std::string::npos) {
+                std::printf("[FAIL] Teammate-change confirm disarm / NG+ smoke check failed! arm=%s first=%s second=%s\n",
+                            armAlex.c_str(), firstBella.c_str(), secondBella.c_str());
+                return 74;
+            }
         }
 
         // 3) 联机客机与主菜单：第 6 项突变与第 7 项乳牙返还按钮均必须严格禁用（全区域双击扫描零触发）
         for (const auto& blockedCase : {std::pair<bool, bool>{true, false}, std::pair<bool, bool>{false, true}}) {
-            setStatusEx(blockedCase.first, blockedCase.second, false);
+            setStatusEx(blockedCase.first, blockedCase.second, nullptr);
             scrollCoreBottom();
             DeleteFileW(actionsPath.c_str());
             for (int y = 430; y <= 685; y += 22) {
@@ -1229,7 +1274,7 @@ static int RunDx11Test(const std::wstring& dllPath) {
             }
         }
         // 恢复房主在档状态与滚动位置供后续 IME 回归用例使用
-        setStatusEx(true, true, false);
+        setStatusEx(true, true, nullptr);
         for (int w = 0; w < 18; ++w) {
             SendMessageW(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<short>(120 * 5)), MAKELPARAM(500, 400));
             swap->Present(0, 0);

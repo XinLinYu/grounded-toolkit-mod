@@ -2589,6 +2589,48 @@ runCase("L29: ADR-0006 纯 GameThread 调度静态源码红线与运行时启动
     assertEq(execInGtCalls, 1, "ADR-0006：main.lua 仅允许启动期 1 次 ExecuteInGameThread 引导调用")
     assertEq(loopInGtCalls, 1, "ADR-0006：main.lua 必须通过 LoopInGameThreadWithDelay 挂载唯一主线程循环")
 
+    -- 同步校验独立模块 milk_molars.lua 与 mutations.lua：严禁任何异步调度与全局 FindFirstOf/FindAllOf 扫描
+    for _, subName in ipairs({ "milk_molars.lua", "mutations.lua" }) do
+        local subPath = scriptsDir .. "\\" .. subName
+        local sf = assert(origIoOpen(subPath, "rb"))
+        local subSrc = sf:read("*a")
+        sf:close()
+        local subInBlk = false
+        local subBad = {}
+        local subLine = 0
+        for line in (subSrc .. "\n"):gmatch("(.-)\r?\n") do
+            subLine = subLine + 1
+            local code = line
+            if subInBlk then
+                local cp = code:find("]]", 1, true)
+                if cp then
+                    subInBlk = false
+                    code = code:sub(cp + 2)
+                else
+                    code = ""
+                end
+            end
+            if code ~= "" then
+                local bs = code:find("%-%-%[%[")
+                if bs then
+                    local before = code:sub(1, bs - 1)
+                    if not code:find("]]", bs + 4, true) then
+                        subInBlk = true
+                    end
+                    code = before
+                else
+                    code = code:gsub("%-%-.*$", "")
+                end
+            end
+            for _, tok in ipairs({ "LoopAsync", "ExecuteAsync", "ExecuteWithDelay", "ExecuteInGameThread", "LoopInGameThreadWithDelay", "FindFirstOf", "FindAllOf" }) do
+                if code:find(tok .. "%s*%(") then
+                    table.insert(subBad, subName .. ":L" .. subLine .. ":" .. tok)
+                end
+            end
+        end
+        assertEq(#subBad, 0, "ADR-0006/0009：" .. subName .. " 禁止异步调度与全局遍历，发现=" .. table.concat(subBad, ","))
+    end
+
     -- 2. 运行时核验：全过程至今 ExecuteInGameThread 总计严格等于 1，且全部 45 个 Hook 均在 GameThread 引导内安装完成
     assertEq(perfCounters.gameThreadBootstraps, 1, "整个回归过程运行期 ExecuteInGameThread 调用总数必须始终为 1")
     assertEq(hooksRegisteredOutsideGameThread, 0, "严禁任何 RegisterHook 在 GameThread 之外注册")
@@ -3543,6 +3585,19 @@ do
             })
         end
 
+        local function fakeNameCrc(str)
+            local h = 2166136261
+            for ci = 1, #str do
+                h = ((h * 16777619) + string.byte(str, ci)) % 2147483647
+            end
+            if h == 0 then h = 1 end
+            return h
+        end
+
+        local function makeNetCrc(str)
+            return { Name = FName(str), Crc = fakeNameCrc(str) }
+        end
+
         local function makePlayerSetup(psObj, pawnObj, cfg)
             psObj.HasAuthority = function() return world.isHost end
             psObj.PlayerId = cfg.playerId
@@ -3555,7 +3610,7 @@ do
             local entries = {}
             for _, u in ipairs(cfg.upgrades or {}) do
                 entries[#entries + 1] = {
-                    UpgradeName = { Name = FName(u.name) },
+                    UpgradeName = makeNetCrc(u.name),
                     Tier = u.tier,
                     StatusEffectID = { A = u.a or 1, B = 2, C = 3, D = 4 },
                 }
@@ -3579,10 +3634,12 @@ do
                     return bonus
                 end,
                 GetTotalSpentPoints = function(self)
+                    -- 精确复刻反汇编 0x14194BED0：NG+ 按 FName_NetCrc+0x08 CRC 匹配 PlayerUpgradesToNotReset！
                     local spent = 0
+                    local protectedCrc = fakeNameCrc("MaxActiveMutations")
                     for _, e in ipairs(self.PlayerUpgrades) do
                         local rn = e.UpgradeName.Name:ToString()
-                        local skipNg = (world.newGamePlusLevel or 0) > 0 and rn == "MaxActiveMutations"
+                        local skipNg = (world.newGamePlusLevel or 0) > 0 and e.UpgradeName.Crc == protectedCrc
                         local r = upgradeRows[rn]
                         if r and not skipNg then
                             local t = e.Tier or 0
@@ -3599,36 +3656,109 @@ do
             })
             psObj.PlayerUpgradeComponent = upgComp
 
+            local activeIdx = cfg.activeLoadout or 0
+            local rawLoadouts = cfg.loadouts or { { "P1", "P2", "P3", "P4", "P5" }, { "A1", "A2", "A3" } }
+            local activeList = cfg.activeEquipped or rawLoadouts[activeIdx + 1] or {}
+            local activeSet = {}
+            for _, pn in ipairs(activeList) do activeSet[pn] = true end
+
+            local allPerkNames = {}
+            local seenPerk = {}
+            local function regPerk(pn)
+                if not seenPerk[pn] then
+                    seenPerk[pn] = true
+                    allPerkNames[#allPerkNames + 1] = pn
+                end
+            end
+            for _, pn in ipairs(activeList) do regPerk(pn) end
+            for _, l in ipairs(rawLoadouts) do
+                for _, pn in ipairs(l) do regPerk(pn) end
+            end
+
+            local perkStatuses = {}
+            for _, pn in ipairs(allPerkNames) do
+                perkStatuses[#perkStatuses + 1] = {
+                    PerkName = makeNetCrc(pn),
+                    Tier = 2,
+                    bEquipped = activeSet[pn] == true,
+                    StatusEffectID = { A = 1, B = 0, C = 0, D = 0 },
+                }
+            end
+
             local loadoutObjs = {}
-            for _, l in ipairs(cfg.loadouts or { { "P1", "P2", "P3", "P4", "P5" }, { "A1", "A2", "A3" } }) do
+            for li0, l in ipairs(rawLoadouts) do
                 local plist = {}
-                for _, pn in ipairs(l) do plist[#plist + 1] = { Name = FName(pn) } end
+                -- 若显式模拟 staleActiveLoadout=true，则让 Loadouts[ActiveLoadout] 保持为空旧值，还原玩家未切过套装的实机状态
+                if not (cfg.staleActiveLoadout and (li0 - 1) == activeIdx) then
+                    for _, pn in ipairs(l) do plist[#plist + 1] = makeNetCrc(pn) end
+                end
                 loadoutObjs[#loadoutObjs + 1] = { Perks = ueArray(plist) }
             end
+
             local perkComp = makeUObject("PerkComponent", "PerkComp_" .. cfg.name, {
                 GetOwner = function() return psObj end,
                 MaxEquippedPerks = 2,
-                ActiveLoadout = cfg.activeLoadout or 0,
+                ActiveLoadout = activeIdx,
                 Loadouts = ueArray(loadoutObjs),
+                Perks = ueArray(perkStatuses),
                 unequipCalls = {},
                 switchCalls = {},
                 GetMaxEquippedPerks = function(self)
                     return self.MaxEquippedPerks + upgComp:GetPerkCountBonus()
                 end,
-                ServerSwitchLoadout = function(self, idx, notify)
-                    self.switchCalls[#self.switchCalls + 1] = { idx = idx, notify = notify }
-                    self.ActiveLoadout = idx
+                GetEquippedPerkNames = function(self)
+                    local out = {}
+                    for _, p in ipairs(self.Perks) do
+                        if p.bEquipped then out[#out + 1] = p.PerkName.Name:ToString() end
+                    end
+                    return out
                 end,
                 ServerUnequipPerk = function(self, perkNameCrc)
-                    local pname = perkNameCrc.Name:ToString()
-                    self.unequipCalls[#self.unequipCalls + 1] = { loadout = self.ActiveLoadout, perk = pname }
-                    local ld = self.Loadouts[self.ActiveLoadout + 1]
-                    for idx = #ld.Perks, 1, -1 do
-                        if ld.Perks[idx].Name:ToString() == pname then
-                            table.remove(ld.Perks, idx)
-                            break
+                    -- 精确复刻反汇编 0x141A7C8B7：仅按 FName_NetCrc+0x08 的 Crc 比对！若 Crc 为空/0 则静默未命中！
+                    local targetCrc = perkNameCrc and perkNameCrc.Crc or 0
+                    self.unequipCalls[#self.unequipCalls + 1] = {
+                        loadout = self.ActiveLoadout,
+                        crc = targetCrc,
+                        perk = perkNameCrc and perkNameCrc.Name and perkNameCrc.Name:ToString() or "",
+                    }
+                    if targetCrc == 0 then return end
+                    for _, p in ipairs(self.Perks) do
+                        if p.PerkName.Crc == targetCrc then
+                            p.bEquipped = false
+                            return
                         end
                     end
+                end,
+                ServerSwitchLoadout = function(self, idx, notify)
+                    -- 精确复刻反汇编 0x141A7C720 + 0x141A7C430：
+                    -- 1) 把当前 Perks 中 bEquipped==true 回写到 Loadouts[ActiveLoadout] 并全部卸下；
+                    -- 2) 遍历 Loadouts[idx] 按 GetMaxEquippedPerks() 上限重新装备（超额尾部自动跳过）。
+                    self.switchCalls[#self.switchCalls + 1] = { idx = idx, notify = notify }
+                    local curLd = self.Loadouts[self.ActiveLoadout + 1]
+                    local saved = {}
+                    for _, p in ipairs(self.Perks) do
+                        if p.bEquipped then
+                            saved[#saved + 1] = { Name = p.PerkName.Name, Crc = p.PerkName.Crc }
+                            p.bEquipped = false
+                        end
+                    end
+                    curLd.Perks = ueArray(saved)
+
+                    local nextLd = self.Loadouts[idx + 1]
+                    local maxEq = self:GetMaxEquippedPerks()
+                    local eqCnt = 0
+                    for _, ref in ipairs(nextLd.Perks) do
+                        if eqCnt < maxEq and ref.Crc and ref.Crc ~= 0 then
+                            for _, p in ipairs(self.Perks) do
+                                if p.PerkName.Crc == ref.Crc and not p.bEquipped then
+                                    p.bEquipped = true
+                                    eqCnt = eqCnt + 1
+                                    break
+                                end
+                            end
+                        end
+                    end
+                    self.ActiveLoadout = idx
                 end,
             })
             psObj.PerkComponent = perkComp
@@ -3707,7 +3837,8 @@ do
             },
             legacyEffects = opts.hostLegacyEffects or {},
             activeLoadout = 1,
-            loadouts = {
+            staleActiveLoadout = opts.staleActiveLoadout == true,
+            loadouts = opts.hostLoadouts or {
                 { "P1", "P2", "P3", "P4", "P5" },
                 { "B1", "B2", "B3", "B4" },
             },
@@ -3998,6 +4129,83 @@ do
         sendAction("refund_my_milk_molars")
         stepTick()
         assertContains(feedback().lastMessage, "部分中止", "写后校验不匹配时必须如实报告异常而非谎报成功")
+    end)
+
+    runCase("L49: 实机冒烟专项（未切过套装的实时 Perks 裁剪、CRC 完整保留、PartyMembers 兜底、addr 键与堆叠倍率共存）", function()
+        -- 1. 模拟玩家从未切过套装（Loadouts[ActiveLoadout] 为空旧值，仅 Perks 中有 4 个 bEquipped==true，且其他套装未超额）
+        local ctxStale = molarWorld({
+            worldTag = "L49_StaleLoadoutSmoke",
+            staleActiveLoadout = true,
+            hostLoadouts = {
+                { "P1", "P2" },                 -- 非激活套装 0 未超额
+                { "B1", "B2", "B3", "B4" },     -- 激活套装 1：Perks 实时装备 4 个，但 Loadouts[1] 为空旧值
+            },
+        })
+        assertEq(#ctxStale.host.perk.Loadouts[2].Perks, 0, "前置条件：未切过套装时 Loadouts[1] 应为空旧值")
+        assertEq(#ctxStale.host.perk:GetEquippedPerkNames(), 4, "前置条件：实时 Perks 中应装备 4 个突变")
+        stepTick()
+
+        sendAction("refund_my_milk_molars")
+        stepTick()
+
+        local eqNow = ctxStale.host.perk:GetEquippedPerkNames()
+        assertEq(#eqNow, 2, "即使 Loadouts[ActiveLoadout] 为空旧值，也必须将实时已装备突变裁剪为 2 个")
+        assertEq(eqNow[1], "B1", "应保留前 2 个实时已装备突变（B1）")
+        assertEq(eqNow[2], "B2", "应保留前 2 个实时已装备突变（B2）")
+        assertEq(#ctxStale.host.perk.Loadouts[2].Perks, 2, "裁剪后应通过静默 ServerSwitchLoadout 将精简结果回写至 Loadouts[1]")
+        assertEq(ctxStale.host.perk.ActiveLoadout, 1, "激活套装索引保持为 1")
+        for _, uq in ipairs(ctxStale.host.perk.unequipCalls) do
+            assertTrue(uq.crc ~= nil and uq.crc ~= 0, "ServerUnequipPerk 必须携带真实非零 FName_NetCrc CRC")
+        end
+        assertContains(feedback().lastMessage, "卸下 2 个超额已装备突变", "应准确汇报实时卸下 2 个超额突变")
+
+        -- 2. PartyMembers 兜底发现 + PlayerId==0 走 addr: 稳定键 + 高级乳牙返还不影响 GlobalItemData.StackSizes 堆叠倍率
+        local ctxCoexist = molarWorld({ worldTag = "L49_PartyMembersAndStack" })
+        local stackEntries = { { tag = "Item.Stack.MolarCoexist", val = 10 } }
+        local stackGid = makeUObject("GlobalItemData", "GlobalItemData_L49", {
+            ItemStackBonusPerTier = 5,
+            MaxDropStackSize = 10,
+            StackSizes = {
+                ForEach = function(_, cb)
+                    for _, e in ipairs(stackEntries) do
+                        cb(
+                            { get = function() return { TagName = makeFName(e.tag) } end },
+                            { get = function() return e.val end, set = function(_, v) e.val = v end }
+                        )
+                    end
+                end,
+            },
+        })
+        world.globalItemData = stackGid
+        -- 仅放房主到 PlayerArray，让 guest1 仅通过 PartyMembers 兜底发现，且把 guest1.PlayerId 设为 0 验证 addr: 键
+        ctxCoexist.guest1.ps.PlayerId = 0
+        world.gs.PlayerArray = ueArray({ makeRemoteUnrealParam(ctxCoexist.host.ps) })
+        ctxCoexist.party.PartyMembers = ueArray({ ctxCoexist.host.pawn, ctxCoexist.guest1.pawn })
+
+        writeJsonFile(modDataDir .. "\\config.json", { stackEnabled = true, stackMultiplier = 5 })
+        stepTick(1.0)
+        assertEq(stackEntries[1].val, 50, "前置条件：物品堆叠倍率 5x 生效为 50")
+
+        local stParty = feedback()
+        assertEq(#stParty.onlineTeammates, 1, "应经 PartyMembers 兜底发现 1 名在线队友")
+        assertTrue(stParty.onlineTeammates[1].key:sub(1, 5) == "addr:", "PlayerId==0 时应降级为 addr: 稳定键")
+
+        sendAction("refund_player_milk_molars", stParty.onlineTeammates[1].key)
+        stepTick()
+        assertEq(ctxCoexist.guest1.upg:GetTotalSpentPoints(), 0, "经 addr: 键定向返还 PartyMembers 队友应生效")
+
+        sendAction("refund_party_mega_molars")
+        stepTick()
+        assertEq(#ctxCoexist.party.ItemStackUpgrades, 0, "全队高级乳牙应清空")
+        assertEq(stackEntries[1].val, 50, "返还全队高级乳牙绝不得破坏 Mod 物品堆叠上限倍率（仍为 50）")
+
+        -- 3. 验证无人联机时 status.json 中 onlineTeammates 严格序列化为 JSON 数组 []（供 C++ nlohmann::json is_array 解析）
+        ctxCoexist.party.PartyMembers = ueArray({ ctxCoexist.host.pawn })
+        stepTick()
+        local rawStatusFile = assert(origIoOpen(modDataDir .. "\\status.json", "rb"))
+        local rawStatusText = rawStatusFile:read("*a")
+        rawStatusFile:close()
+        assertContains(rawStatusText, '"onlineTeammates":[]', "无在线队友时 status.json 必须输出 JSON 空数组 [] 而非空对象 {}")
     end)
 end
 

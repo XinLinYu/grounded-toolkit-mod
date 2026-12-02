@@ -1327,6 +1327,7 @@ void RenderModMenuWindow(const ModConfig& immutableCfg, ModConfig& cfg, bool& cf
             static std::string s_selectedMolarTeammateKey;
             const unsigned long long molarNowTick = GetTickCount64();
             if (!status.inWorld || isClientBlocked ||
+                (s_molarConfirm.kind == MolarRefundConfirmKind::SelectedTeammate && status.onlineTeammates.empty()) ||
                 (s_molarConfirm.kind != MolarRefundConfirmKind::None &&
                  (molarNowTick < s_molarConfirm.armedTick ||
                   (molarNowTick - s_molarConfirm.armedTick) >= kMolarConfirmWindowMs))) {

@@ -314,19 +314,6 @@ local function collectProtectedUpgradeNames(ngPlusLevel, instance)
     return protected, (next(protected) ~= nil)
 end
 
---- 从 FGuid userdata/table 提取纯 Lua 结构体，防止重写 TArray 时引用即将释放的旧缓冲区。
-local function copyGuidTable(guid)
-    local out = { A = 0, B = 0, C = 0, D = 0 }
-    if not guid then return out end
-    pcall(function()
-        out.A = tonumber(guid.A) or 0
-        out.B = tonumber(guid.B) or 0
-        out.C = tonumber(guid.C) or 0
-        out.D = tonumber(guid.D) or 0
-    end)
-    return out
-end
-
 --- 按需要撤销的状态效果 RowName 计数，从角色 StatusEffectComponent 精准移除本轮洗掉的 Upgrade 增益（绝不误删 NG+ LegacyEffects）。
 local function removeResetStatusEffects(pawn, removeNeed)
     if not address(pawn) or next(removeNeed) == nil then
@@ -413,7 +400,11 @@ local function removeResetStatusEffects(pawn, removeNeed)
     return removed
 end
 
---- 槽位上限下降后，经原版 UPerkComponent 接口静默卸下全部突变套装超出新上限的尾部突变。
+--- 槽位上限下降后，经原版 UPerkComponent 接口静默卸下当前激活与全部切换套装超出新上限的尾部突变。
+-- 底层契约（基于实机反汇编）：
+--   1. ServerUnequipPerk_Implementation 按 FName_NetCrc+0x08 未反射 CRC 比对，必须原样传入实体的 PerkName 结构体句柄；
+--   2. 当前激活套装的实时已装备突变存于 UPerkComponent.Perks（bEquipped==true），Loadouts[ActiveLoadout] 仅在切套装时回写；
+--   3. ServerSwitchLoadout 先将当前已装备突变回写至原套装，再按 GetMaxEquippedPerks() 上限装备目标套装（超额尾部自动跳过）。
 local function trimExcessEquippedPerks(ps)
     local perkComp = nil
     pcall(function() perkComp = ps.PerkComponent end)
@@ -426,12 +417,41 @@ local function trimExcessEquippedPerks(ps)
         return 0
     end
 
+    local function unequipActiveExcess()
+        local perksList = nil
+        pcall(function() perksList = perkComp.Perks end)
+        local pCount = arrayCount(perksList)
+        if type(pCount) ~= "number" or pCount <= 0 then
+            return 0
+        end
+
+        local equipped = {}
+        for i = 1, pCount do
+            local entry = perksList[i]
+            local isEq = entry and (entry.bEquipped == true or entry.bEquipped == 1)
+            if isEq and entry.PerkName ~= nil then
+                equipped[#equipped + 1] = entry.PerkName
+            end
+        end
+        if #equipped <= maxSlots then
+            return 0
+        end
+
+        local unequipped = 0
+        for k = #equipped, maxSlots + 1, -1 do
+            local okUneq = pcall(function()
+                perkComp:ServerUnequipPerk(equipped[k])
+            end)
+            if okUneq then
+                unequipped = unequipped + 1
+            end
+        end
+        return unequipped
+    end
+
     local loadouts = nil
     pcall(function() loadouts = perkComp.Loadouts end)
-    local loadoutCount = arrayCount(loadouts)
-    if type(loadoutCount) ~= "number" or loadoutCount <= 0 then
-        return 0
-    end
+    local loadoutCount = arrayCount(loadouts) or 0
 
     local origLoadout = 0
     pcall(function()
@@ -440,40 +460,46 @@ local function trimExcessEquippedPerks(ps)
         end
     end)
 
+    -- 1. 先卸下当前激活套装（Perks 中 bEquipped==true）超出新槽位上限的尾部突变
+    local activeTrimmed = unequipActiveExcess()
+    local trimmed = activeTrimmed
     local currentLoadout = origLoadout
-    local trimmed = 0
+    local touchedInactive = {}
 
+    -- 2. 遍历全部非激活套装：凡历史保存条目超出 maxSlots 者，静默切入裁剪并由后续切换自动回写精简结果
     for li = 0, loadoutCount - 1 do
-        local loadout = loadouts[li + 1]
-        local perks = loadout and loadout.Perks or nil
-        local perkCount = arrayCount(perks) or 0
-        if perkCount > maxSlots then
-            local excessNames = {}
-            for pi = perkCount, maxSlots + 1, -1 do
-                local pname = nameToString(perks[pi])
-                if pname then
-                    excessNames[#excessNames + 1] = pname
-                end
-            end
-            if #excessNames > 0 then
-                if currentLoadout ~= li then
-                    pcall(function() perkComp:ServerSwitchLoadout(li, false) end)
+        if li ~= origLoadout then
+            local ld = loadouts[li + 1]
+            local beforeCnt = arrayCount(ld and ld.Perks) or 0
+            if beforeCnt > maxSlots then
+                local okSw = pcall(function()
+                    perkComp:ServerSwitchLoadout(li, false)
+                end)
+                if okSw then
                     currentLoadout = li
-                end
-                for _, pname in ipairs(excessNames) do
-                    local okUneq = pcall(function()
-                        perkComp:ServerUnequipPerk({ Name = FName(pname) })
-                    end)
-                    if okUneq then
-                        trimmed = trimmed + 1
-                    end
+                    unequipActiveExcess()
+                    touchedInactive[#touchedInactive + 1] = { idx = li, before = beforeCnt }
                 end
             end
         end
     end
 
-    if currentLoadout ~= origLoadout then
+    -- 3. 切回原激活套装（同步将最后一个非激活套装与当前激活套装的裁剪结果回写至 Loadouts 并静默通知客机）
+    local origLoadoutStale = origLoadout >= 0 and origLoadout < loadoutCount
+        and ((arrayCount(loadouts[origLoadout + 1] and loadouts[origLoadout + 1].Perks) or 0) > maxSlots)
+    if (currentLoadout ~= origLoadout or activeTrimmed > 0 or origLoadoutStale)
+        and origLoadout >= 0 and origLoadout < loadoutCount then
         pcall(function() perkComp:ServerSwitchLoadout(origLoadout, false) end)
+    end
+
+    local freshLoadouts = loadouts
+    pcall(function() freshLoadouts = perkComp.Loadouts end)
+    for _, item in ipairs(touchedInactive) do
+        local ld = freshLoadouts and freshLoadouts[item.idx + 1] or nil
+        local afterCnt = arrayCount(ld and ld.Perks) or 0
+        if item.before > afterCnt then
+            trimmed = trimmed + (item.before - afterCnt)
+        end
     end
 
     return trimmed
@@ -509,11 +535,8 @@ local function refundSinglePlayer(ps, comp, upgradeTable, protectedSet, ngPlusFa
             local isProtected = (protectedSet[rn] == true)
                 or (ngPlusFallbackPerkProtect and validRow and validRow.UpgradeType == E_PLAYER_UPGRADE_TYPE_PERK)
             if isProtected then
-                keptEntries[#keptEntries + 1] = {
-                    UpgradeName = { Name = FName(rn) },
-                    Tier = tier,
-                    StatusEffectID = copyGuidTable(entry.StatusEffectID),
-                }
+                -- 原样保留原始 FPlayerUpgrade 结构体句柄，由 UE4SS CopyScriptStruct 完整拷贝全部 32 字节（含未反射的 FName_NetCrc+0x08 CRC）
+                keptEntries[#keptEntries + 1] = entry
             end
             if not isProtected then
                 resetEntryCount = resetEntryCount + 1
