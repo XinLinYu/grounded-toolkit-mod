@@ -826,6 +826,67 @@ static std::atomic<float> g_lastMenuWinW{0.0f};
 static std::atomic<float> g_lastMenuWinH{0.0f};
 static std::atomic<bool> g_selectAboutTabNextFrame{false};
 
+enum class MolarRefundConfirmKind {
+    None = 0,
+    MyPersonal = 1,
+    AllPersonal = 2,
+    PartyMega = 3,
+    SelectedTeammate = 4,
+};
+
+struct MolarRefundConfirmState {
+    MolarRefundConfirmKind kind = MolarRefundConfirmKind::None;
+    std::string targetKey;
+    unsigned long long armedTick = 0;
+};
+
+constexpr unsigned long long kMolarConfirmWindowMs = 3000;
+
+/// 渲染带 3 秒二次点击防误触确认的乳牙返还按钮；返回 true 表示已完成二次确认。
+bool RenderConfirmedRefundButton(
+    const char* idleLabel,
+    const char* confirmPrefix,
+    const char* stableId,
+    MolarRefundConfirmKind kind,
+    const std::string& targetKey,
+    MolarRefundConfirmState& confirm,
+    unsigned long long nowTick) {
+    const bool isArmed =
+        confirm.kind == kind &&
+        confirm.targetKey == targetKey &&
+        nowTick >= confirm.armedTick &&
+        (nowTick - confirm.armedTick) < kMolarConfirmWindowMs;
+
+    char labelBuf[160];
+    if (isArmed) {
+        const unsigned long long elapsed = nowTick - confirm.armedTick;
+        const int remainSec = static_cast<int>((kMolarConfirmWindowMs - elapsed + 999ULL) / 1000ULL);
+        std::snprintf(labelBuf, sizeof(labelBuf), "%s(%ds)###%s", confirmPrefix, remainSec, stableId);
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.76f, 0.42f, 0.12f, 0.95f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.88f, 0.50f, 0.16f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.68f, 0.34f, 0.08f, 1.00f));
+    }
+    if (!isArmed) {
+        std::snprintf(labelBuf, sizeof(labelBuf), "%s###%s", idleLabel, stableId);
+    }
+
+    const bool clicked = ImGui::Button(labelBuf);
+    if (isArmed) {
+        ImGui::PopStyleColor(3);
+    }
+    if (!clicked) {
+        return false;
+    }
+    if (isArmed) {
+        confirm = {};
+        return true;
+    }
+    confirm.kind = kind;
+    confirm.targetKey = targetKey;
+    confirm.armedTick = nowTick;
+    return false;
+}
+
 /// 绘制带下划线的可点击外链文本，点击后通过后台安全白名单通道拉起系统外部默认浏览器。
 void RenderClickableUrl(const char* displayText, std::string_view targetUrl) {
     ImGui::PushID(displayText);
@@ -1257,6 +1318,156 @@ void RenderModMenuWindow(const ModConfig& immutableCfg, ModConfig& cfg, bool& cf
                     "说明：将目标玩家全部突变补至原版最高阶，保留当前装备/套装/槽位并随存档保存；新队友进房后房主再点一次全队按钮即可补齐。");
             }
 
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+
+            // 7. 乳牙已加点全部返还（房主权威 + 3 秒二次点击防误触，见 ADR-0009）
+            static MolarRefundConfirmState s_molarConfirm{};
+            static std::string s_selectedMolarTeammateKey;
+            const unsigned long long molarNowTick = GetTickCount64();
+            if (!status.inWorld || isClientBlocked ||
+                (s_molarConfirm.kind != MolarRefundConfirmKind::None &&
+                 (molarNowTick < s_molarConfirm.armedTick ||
+                  (molarNowTick - s_molarConfirm.armedTick) >= kMolarConfirmWindowMs))) {
+                s_molarConfirm = {};
+            }
+
+            ImGui::TextColored(ImVec4(0.45f, 0.88f, 1.0f, 1.0f), "7. 乳牙已加点全部返还（房主操作，随存档保存，不影响成就）");
+            ImGui::BeginDisabled(!status.inWorld || isClientBlocked);
+            if (RenderConfirmedRefundButton(
+                    "返还我的普通乳牙",
+                    "确认返还我的普通乳牙？",
+                    "refund_my_molar",
+                    MolarRefundConfirmKind::MyPersonal,
+                    "",
+                    s_molarConfirm,
+                    molarNowTick)) {
+                IpcBridge::Instance().PushAction("refund_my_milk_molars");
+            }
+            ImGui::SameLine();
+            if (RenderConfirmedRefundButton(
+                    "返还全队普通乳牙",
+                    "确认返还全队普通乳牙？",
+                    "refund_all_molar",
+                    MolarRefundConfirmKind::AllPersonal,
+                    "",
+                    s_molarConfirm,
+                    molarNowTick)) {
+                IpcBridge::Instance().PushAction("refund_all_milk_molars");
+            }
+            ImGui::SameLine();
+            if (RenderConfirmedRefundButton(
+                    "返还全队高级乳牙",
+                    "确认返还全队高级乳牙？",
+                    "refund_party_mega",
+                    MolarRefundConfirmKind::PartyMega,
+                    "",
+                    s_molarConfirm,
+                    molarNowTick)) {
+                IpcBridge::Instance().PushAction("refund_party_mega_molars");
+            }
+
+            if (status.inWorld && !isClientBlocked && !status.onlineTeammates.empty()) {
+                int selectedIdx = -1;
+                for (int i = 0; i < static_cast<int>(status.onlineTeammates.size()); ++i) {
+                    if (status.onlineTeammates[i].key == s_selectedMolarTeammateKey) {
+                        selectedIdx = i;
+                        break;
+                    }
+                }
+                if (selectedIdx < 0) {
+                    selectedIdx = 0;
+                    s_selectedMolarTeammateKey = status.onlineTeammates[0].key;
+                    if (s_molarConfirm.kind == MolarRefundConfirmKind::SelectedTeammate) {
+                        s_molarConfirm = {};
+                    }
+                }
+
+                const OnlineTeammateMolarInfo& curMate = status.onlineTeammates[selectedIdx];
+                char previewBuf[192];
+                std::snprintf(
+                    previewBuf,
+                    sizeof(previewBuf),
+                    "%s（已加点 %d / 可用 %d）",
+                    curMate.name.c_str(),
+                    curMate.spentMilkMolars,
+                    curMate.remainingMilkMolars);
+
+                ImGui::SetNextItemWidth(280.0f * uiScale);
+                if (ImGui::BeginCombo("##molar_teammate_combo", previewBuf)) {
+                    for (int i = 0; i < static_cast<int>(status.onlineTeammates.size()); ++i) {
+                        const OnlineTeammateMolarInfo& mate = status.onlineTeammates[i];
+                        char itemBuf[192];
+                        std::snprintf(
+                            itemBuf,
+                            sizeof(itemBuf),
+                            "%s（已加点 %d / 可用 %d）###mate_%s",
+                            mate.name.c_str(),
+                            mate.spentMilkMolars,
+                            mate.remainingMilkMolars,
+                            mate.key.c_str());
+                        const bool isSelected = (i == selectedIdx);
+                        if (ImGui::Selectable(itemBuf, isSelected)) {
+                            if (s_selectedMolarTeammateKey != mate.key) {
+                                s_selectedMolarTeammateKey = mate.key;
+                                if (s_molarConfirm.kind == MolarRefundConfirmKind::SelectedTeammate) {
+                                    s_molarConfirm = {};
+                                }
+                            }
+                        }
+                        if (isSelected) {
+                            ImGui::SetItemDefaultFocus();
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+
+                ImGui::SameLine();
+                if (RenderConfirmedRefundButton(
+                        "返还所选队友普通乳牙",
+                        "确认返还该队友普通乳牙？",
+                        "refund_mate_molar",
+                        MolarRefundConfirmKind::SelectedTeammate,
+                        s_selectedMolarTeammateKey,
+                        s_molarConfirm,
+                        molarNowTick)) {
+                    IpcBridge::Instance().PushAction("refund_player_milk_molars", s_selectedMolarTeammateKey);
+                }
+            }
+            ImGui::EndDisabled();
+
+            if (isClientBlocked) {
+                ImGui::TextColored(
+                    ImVec4(1.0f, 0.72f, 0.32f, 1.0f),
+                    "当前为联机客机，仅房主可操作：由房主点击对应乳牙返还按钮即可原生同步并随存档保存。");
+            }
+            if (!status.inWorld && !isClientBlocked) {
+                ImGui::TextDisabled(
+                    "进入生存存档后可用；支持房主返还个人/指定队友/全队普通乳牙及全队高级乳牙，100% 保留 Steam 成就。");
+            }
+            if (status.inWorld && !isClientBlocked) {
+                if (status.newGamePlusLevel > 0) {
+                    ImGui::TextDisabled(
+                        "房主普通乳牙：已加点 %d / 可用 %d | 全队高级乳牙：已加点 %d / 可用 %d | NG+%d（自动保留免重置项与历史周目增益）",
+                        status.spentMilkMolars,
+                        status.remainingMilkMolars,
+                        status.spentMegaMolars,
+                        status.remainingMegaMolars,
+                        status.newGamePlusLevel);
+                }
+                if (status.newGamePlusLevel <= 0) {
+                    ImGui::TextDisabled(
+                        "房主普通乳牙：已加点 %d / 可用 %d | 全队高级乳牙：已加点 %d / 可用 %d",
+                        status.spentMilkMolars,
+                        status.remainingMilkMolars,
+                        status.spentMegaMolars,
+                        status.remainingMegaMolars);
+                }
+                ImGui::TextDisabled(
+                    "首次点击进入 3 秒确认，再点执行；0 周目返还普通乳牙后将自动卸下超出默认 2 格的尾部突变，高级乳牙返还不影响现存堆叠。");
+            }
+
             ImGui::EndChild();
             ImGui::EndTabItem();
         }
@@ -1446,6 +1657,7 @@ void RenderModMenuWindow(const ModConfig& immutableCfg, ModConfig& cfg, bool& cf
             ImGui::BulletText("列表右侧的 [原版热区(全队)] 与悬停按 G/Ctrl+左键 放置的原版路标调用游戏原版联机机制，会对全队生效。");
             ImGui::BulletText("死亡背包保留、免除死亡耐久惩罚与一键找回背包：仅限房主操作，开启死亡保留后全队共享；房主点击“找回全队背包”可将在线队友的掉落背包送至各自脚边（离线玩家背包送至房主脚边）。");
             ImGui::BulletText("突变一键解锁并满阶：仅限房主操作，支持“解锁我的突变”与“解锁全队突变”两种范围；房主点击全队按钮后由游戏原生同步给所有在线队友（含未装 Mod 或跨平台队友）并随存档保存。");
+            ImGui::BulletText("乳牙已加点全部返还：仅限房主操作，支持返还房主本人、指定在线队友或全队在线玩家的普通乳牙，以及全队共享的高级乳牙（均带 3 秒二次点击防误触确认）；由游戏原生同步给未装 Mod 或跨平台队友并随存档保存。");
             ImGui::BulletText("物品堆叠上限倍率：房主可直接享受大堆叠；队友安装绿色分享包后可同步享受大堆叠、免费制作与客机独立 M 地图追踪。");
             ImGui::BulletText("本插件不会将存档切换为“自定义模式”，不影响 Steam 成就解锁。");
             ImGui::EndTabItem();

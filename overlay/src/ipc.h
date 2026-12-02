@@ -135,6 +135,14 @@ struct MapLiveState {
     std::vector<MapPin> pins;
 };
 
+/// 联机房主视角下单个在线队友的普通乳牙状态摘要（供定向返还下拉选择）。
+struct OnlineTeammateMolarInfo {
+    std::string key;
+    std::string name;
+    int spentMilkMolars = 0;
+    int remainingMilkMolars = 0;
+};
+
 /// Lua 端上报的运行时状态摘要，用于菜单顶部状态栏与权限控制展示。
 struct RuntimeStatus {
     bool inWorld = false;                      ///< 是否已进入可游玩存档
@@ -150,6 +158,12 @@ struct RuntimeStatus {
     int uncollectedMegaMolars = 0;
     int totalMilkMolars = 0;
     int totalMegaMolars = 0;
+    int spentMilkMolars = 0;                   ///< 房主当前周目已加点普通乳牙点数
+    int remainingMilkMolars = 0;               ///< 房主当前可用普通乳牙点数
+    int spentMegaMolars = 0;                   ///< 全队共享已加点高级乳牙点数
+    int remainingMegaMolars = 0;               ///< 全队共享当前可用高级乳牙点数
+    int newGamePlusLevel = 0;                  ///< 当前存档多周目 NG+ 等级（0 为常规周目）
+    std::vector<OnlineTeammateMolarInfo> onlineTeammates; ///< 当前房间在线队友列表（不含房主本人）
     int catalogCount = 0;
     int lootCompCount = 0;
     std::string stackSummary;

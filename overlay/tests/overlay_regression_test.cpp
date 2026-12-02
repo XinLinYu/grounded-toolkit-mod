@@ -1098,18 +1098,25 @@ static int RunDx11Test(const std::wstring& dllPath) {
     std::printf("[TEST-DX11] After F8 state=0x%X (expect bit2=MenuOpen)\n", st2);
     if ((st2 & 4) == 0) return 26;
 
-    // DX11 固定 1280x720 菜单：滚动至首页底部第 6 项「突变一键解锁并满阶」，
-    // 验证房主双按钮（unlock_my_perks_max / unlock_all_perks_max）正常写盘，客机与主菜单严格禁用。
+    // DX11 固定 1280x720 菜单：滚动至首页底部第 6 项「突变一键解锁并满阶」与第 7 项「乳牙已加点全部返还」，
+    // 验证房主突变按钮正常写盘、乳牙返还 3 秒二次点击防误触确认与在线队友下拉定向返还，以及客机与主菜单严格禁用。
     SendMessageW(hwnd, WM_SETFOCUS, 0, 0);
     {
         const auto actionsPath = dataDir + L"\\actions.json";
         const auto frames = [&] {
             for (int i = 0; i < 3; ++i) { swap->Present(0, 0); Sleep(16); }
         };
-        const auto setStatus = [&](bool inWorld, bool isHost) {
+        const auto setStatusEx = [&](bool inWorld, bool isHost, bool withTeammate) {
             std::ofstream st(dataDir + L"\\status.json", std::ios::binary | std::ios::trunc);
             st << "{\"inWorld\":" << (inWorld ? "true" : "false")
-               << ",\"isHost\":" << (isHost ? "true" : "false") << "}";
+               << ",\"isHost\":" << (isHost ? "true" : "false")
+               << ",\"spentMilkMolars\":15,\"remainingMilkMolars\":5"
+               << ",\"spentMegaMolars\":6,\"remainingMegaMolars\":4"
+               << ",\"newGamePlusLevel\":0,\"onlineTeammates\":[";
+            if (withTeammate) {
+                st << "{\"key\":\"pid:42\",\"name\":\"Alex\",\"spentMilkMolars\":8,\"remainingMilkMolars\":7}";
+            }
+            st << "]}";
             st.close();
             Sleep(450);
             PumpMessages();
@@ -1119,7 +1126,7 @@ static int RunDx11Test(const std::wstring& dllPath) {
             const LPARAM center = MAKELPARAM(500, 400);
             SendMessageW(hwnd, WM_MOUSEMOVE, 0, center);
             frames();
-            for (int w = 0; w < 12; ++w) {
+            for (int w = 0; w < 18; ++w) {
                 SendMessageW(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<short>(-120 * 5)), center);
                 swap->Present(0, 0);
                 Sleep(10);
@@ -1138,15 +1145,19 @@ static int RunDx11Test(const std::wstring& dllPath) {
             Sleep(180);
             return ReadTextFile(actionsPath);
         };
+        const auto doubleClickAt = [&](int x, int y, std::string& firstActOut) {
+            firstActOut = clickAt(x, y);
+            return clickAt(x, y);
+        };
 
-        // 1) 房主在存档中：滚到底部，点击「解锁我的突变并满阶」与「解锁全队突变并满阶」
-        setStatus(true, true);
+        // 1) 房主在存档中（带 1 名在线队友）：滚到底部，先验证第 6 项突变双按钮
+        setStatusEx(true, true, true);
         scrollCoreBottom();
         std::string myAct, allAct;
-        for (int y = 610; y <= 680 && myAct.find("unlock_my_perks_max") == std::string::npos; y += 12) {
+        for (int y = 400; y <= 680 && myAct.find("unlock_my_perks_max") == std::string::npos; y += 12) {
             myAct = clickAt(320, y);
         }
-        for (int y = 610; y <= 680 && allAct.find("unlock_all_perks_max") == std::string::npos; y += 12) {
+        for (int y = 400; y <= 680 && allAct.find("unlock_all_perks_max") == std::string::npos; y += 12) {
             allAct = clickAt(500, y);
         }
         if (myAct.find("unlock_my_perks_max") == std::string::npos ||
@@ -1155,31 +1166,78 @@ static int RunDx11Test(const std::wstring& dllPath) {
             return 69;
         }
 
-        // 2) 联机客机与主菜单：按钮必须严格禁用（全高度扫描点击零触发）
-        for (const auto& blockedCase : {std::pair<bool, bool>{true, false}, std::pair<bool, bool>{false, true}}) {
-            setStatus(blockedCase.first, blockedCase.second);
-            scrollCoreBottom();
-            for (int y = 610; y <= 685; y += 15) {
-                const auto a1 = clickAt(320, y);
-                const auto a2 = clickAt(500, y);
-                if (a1.find("unlock_my_perks_max") != std::string::npos ||
-                    a2.find("unlock_all_perks_max") != std::string::npos) {
-                    std::printf("[FAIL] Mutation button was NOT disabled when inWorld=%d isHost=%d!\n",
-                                blockedCase.first ? 1 : 0, blockedCase.second ? 1 : 0);
-                    return 70;
+        // 2) 第 7 项乳牙返还：验证首次点击进入 3 秒防误触确认（零写盘），二次点击立刻落盘对应动作
+        auto verifyTwoClickAction = [&](int x, int yStart, int yEnd, const char* expectedType, const char* expectedPayload) -> bool {
+            for (int y = yStart; y <= yEnd; y += 10) {
+                std::string firstAct;
+                const std::string secondAct = doubleClickAt(x, y, firstAct);
+                if (firstAct.find(expectedType) != std::string::npos) {
+                    std::printf("[FAIL] Milk molar refund button '%s' fired on SINGLE click without 3s confirm!\n", expectedType);
+                    return false;
                 }
+                if (secondAct.find(expectedType) != std::string::npos) {
+                    if (expectedPayload && expectedPayload[0] != '\0' &&
+                        secondAct.find(expectedPayload) == std::string::npos) {
+                        std::printf("[FAIL] Action '%s' missing expected payload '%s'! act=%s\n",
+                                    expectedType, expectedPayload, secondAct.c_str());
+                        return false;
+                    }
+                    return true;
+                }
+            }
+            std::printf("[FAIL] Two-click Milk Molar refund button '%s' NOT triggered at x=%d y=[%d..%d]!\n",
+                        expectedType, x, yStart, yEnd);
+            return false;
+        };
+
+        if (!verifyTwoClickAction(308, 500, 660, "refund_my_milk_molars", nullptr) ||
+            !verifyTwoClickAction(436, 500, 660, "refund_all_milk_molars", nullptr) ||
+            !verifyTwoClickAction(564, 500, 660, "refund_party_mega_molars", nullptr) ||
+            !verifyTwoClickAction(610, 530, 685, "refund_player_milk_molars", "pid:42")) {
+            return 71;
+        }
+
+        // 3) 联机客机与主菜单：第 6 项突变与第 7 项乳牙返还按钮均必须严格禁用（全区域双击扫描零触发）
+        for (const auto& blockedCase : {std::pair<bool, bool>{true, false}, std::pair<bool, bool>{false, true}}) {
+            setStatusEx(blockedCase.first, blockedCase.second, false);
+            scrollCoreBottom();
+            DeleteFileW(actionsPath.c_str());
+            for (int y = 430; y <= 685; y += 22) {
+                for (int x : {308, 436, 564, 610}) {
+                    const LPARAM pt = MAKELPARAM(x, y);
+                    for (int clickIdx = 0; clickIdx < 2; ++clickIdx) {
+                        SendMessageW(hwnd, WM_MOUSEMOVE, 0, pt);
+                        swap->Present(0, 0);
+                        SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, pt);
+                        swap->Present(0, 0);
+                        SendMessageW(hwnd, WM_LBUTTONUP, 0, pt);
+                        swap->Present(0, 0);
+                    }
+                }
+            }
+            Sleep(220);
+            const std::string combined = ReadTextFile(actionsPath);
+            if (combined.find("unlock_my_perks_max") != std::string::npos ||
+                combined.find("unlock_all_perks_max") != std::string::npos ||
+                combined.find("refund_my_milk_molars") != std::string::npos ||
+                combined.find("refund_all_milk_molars") != std::string::npos ||
+                combined.find("refund_party_mega_molars") != std::string::npos ||
+                combined.find("refund_player_milk_molars") != std::string::npos) {
+                std::printf("[FAIL] Host-authority button was NOT disabled when inWorld=%d isHost=%d! act=%s\n",
+                            blockedCase.first ? 1 : 0, blockedCase.second ? 1 : 0, combined.c_str());
+                return 70;
             }
         }
         // 恢复房主在档状态与滚动位置供后续 IME 回归用例使用
-        setStatus(true, true);
-        for (int w = 0; w < 12; ++w) {
+        setStatusEx(true, true, false);
+        for (int w = 0; w < 18; ++w) {
             SendMessageW(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<short>(120 * 5)), MAKELPARAM(500, 400));
             swap->Present(0, 0);
             Sleep(10);
         }
         frames();
     }
-    std::printf("[TEST-DX11] Verified host Section-6 self/team mutation buttons; client & main-menu stay disabled!\n");
+    std::printf("[TEST-DX11] Verified host Section-6 mutations + Section-7 Milk Molar 3s two-click refund & teammate selector; client & main-menu stay disabled!\n");
 
     // 验证内置自绘候选条（imeCandidateMode=2）在点击主菜单置顶后依然在顶层前景渲染、且鼠标点击候选字不抢焦点（ADR-0003 / Q4）
     setWantText(1, 360.0f, 260.0f);

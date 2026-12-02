@@ -552,7 +552,8 @@ _G.StaticFindObject = function(path)
             GetLocalSurvivalPlayerController = function() return world.mutationLocalPC end,
             GetLocalSurvivalPlayerState = function() return world.mutationLocalPC.PlayerState end,
             IsLoadingSave = function() return world.mutationLoading == true end,
-            IsPlaygroundMode = function() return false end,
+            IsPlaygroundMode = function() return world.playgroundMode == true end,
+            GetNewGamePlusVersion = function() return world.newGamePlusLevel or 0 end,
             GetPlayerCharacterFromPlayerGuid = function(_, _gs, guid)
                 for _, ch in ipairs(world.teammates) do
                     local g = ch.PlayerGuid
@@ -3432,6 +3433,571 @@ do
         assertEq(clientSt.mutationBlockReason, nil, "不应残留旧 mutationBlockReason 字段")
         assertEq(clientSt.mutationFeedback, nil, "不应残留旧 mutationFeedback 字段")
         world.isHost = true
+    end)
+
+    -- ============================================================
+    -- L43 ~ L48：乳牙已加点全部返还（普通乳牙 + 指定队友 + 全队 + NG+ 保护 + 高级乳牙 + 权限边界）
+    -- ============================================================
+    local function molarWorld(opts)
+        opts = opts or {}
+        local gms = buildWorld({ worldTag = opts.worldTag or "MolarRefundTest" })
+        gms.bUpgradesUnlocked = opts.upgradesUnlocked == true
+        world.newGamePlusLevel = opts.ngPlusLevel or 0
+        world.playgroundMode = opts.playground == true
+        world.mutationLoading = false
+
+        local ueWorld = makeUObject("World", "MolarWorld", { GameState = world.gs })
+        world.mutationViewport = makeUObject("GameViewportClient", "MolarViewport", { GetWorld = function() return ueWorld end })
+        world.mutationLocalPC = world.pc
+        world.mutationLocalPC.GetWorld = function() return ueWorld end
+        world.mutationLocalPC.IsLocalPlayerController = function() return true end
+        world.mutationLocalPC.HasAuthority = function() return world.isHost end
+
+        local upgradeRows = {
+            MaxHealth = {
+                BaseCost = 1,
+                UpgradeType = 1, -- StatusEffect
+                Tiers = ueArray({
+                    { StatusEffectData = ueArray({ { RowName = FName("SE_Molar_HP_1") } }), Value = 15 },
+                    { StatusEffectData = ueArray({ { RowName = FName("SE_Molar_HP_2") } }), Value = 30 },
+                    { StatusEffectData = ueArray({ { RowName = FName("SE_Molar_HP_3") } }), Value = 45 },
+                }),
+            },
+            MaxStamina = {
+                BaseCost = 1,
+                UpgradeType = 1,
+                Tiers = ueArray({
+                    { StatusEffectData = ueArray({ { RowName = FName("SE_Molar_Stam_1") } }), Value = 10 },
+                    { StatusEffectData = ueArray({ { RowName = FName("SE_Molar_Stam_2") } }), Value = 20 },
+                }),
+            },
+            MaxActiveMutations = {
+                BaseCost = 1,
+                UpgradeType = 2, -- Perk
+                Tiers = ueArray({
+                    { StatusEffectData = ueArray({}), Value = 1 },
+                    { StatusEffectData = ueArray({}), Value = 2 },
+                    { StatusEffectData = ueArray({}), Value = 3 },
+                }),
+            },
+        }
+        local upgradeTable = makeUObject("DataTable", "Table_PlayerUpgrades", {
+            FindRow = function(_, name) return upgradeRows[name] end,
+        })
+        gameInstanceMock.GlobalTableData = makeUObject("GlobalTableData", "GlobalTableData_Molar", {
+            PlayerUpgradesTable = upgradeTable,
+        })
+
+        if opts.explicitNgPlusNotReset ~= false then
+            local ngSettings = {
+                PlayerUpgradesToNotReset = ueArray({
+                    { RowName = FName("MaxActiveMutations") },
+                }),
+            }
+            gameInstanceMock.GlobalSaveLoadData = makeUObject("GlobalSaveLoadData", "GlobalSaveLoadData_Molar", {
+                CustomLoadRestoreSettings = {
+                    ForEach = function(_, cb)
+                        cb({ get = function() return 2 end }, { get = function() return ngSettings end })
+                    end,
+                },
+            })
+        else
+            gameInstanceMock.GlobalSaveLoadData = nil
+        end
+
+        local totalPersonalPool = opts.totalPersonalPoints or 20
+        local totalPartyPool = opts.totalPartyPoints or 12
+        local party = makeUObject("PartyComponent", "PartyComp_Molar", {
+            PartyMembers = ueArray({}),
+            PersonalUpgradePoints = totalPersonalPool,
+            PartyUpgradePoints = totalPartyPool,
+            ItemStackUpgrades = ueArray(opts.initialMegaUpgrades or {
+                { ItemStackTag = { TagName = FName("Item.Stack.Resource") }, Tier = 2 }, -- 1+2 = 3
+                { ItemStackTag = { TagName = FName("Item.Stack.Consumable") }, Tier = 2 }, -- 1+2 = 3
+            }),
+            onRepCalls = 0,
+            GetTotalPersonalUpgradePoints = function(self) return self.PersonalUpgradePoints end,
+            GetTotalPartyUpgradePoints = function(self) return self.PartyUpgradePoints end,
+            GetRemainingPartyUpgradePoints = function(self)
+                if gms.bUpgradesUnlocked then return 0 end
+                local spent = 0
+                for _, item in ipairs(self.ItemStackUpgrades) do
+                    local t = item.Tier or 0
+                    spent = spent + math.floor(t * (t + 1) / 2)
+                end
+                return self.PartyUpgradePoints - spent
+            end,
+            OnRep_ItemStackUpgrades = function(self) self.onRepCalls = self.onRepCalls + 1 end,
+        })
+        world.gs.PartyComponent = party
+        world.gs.forceNetCalls = 0
+        world.gs.ForceNetUpdate = function(self) self.forceNetCalls = self.forceNetCalls + 1 end
+        world.gs.AreUpgradesUnlocked = function() return gms.bUpgradesUnlocked == true end
+
+        local function makeEffect(rowName, originType)
+            return makeUObject("StatusEffect", "SE_" .. rowName .. "_" .. tostring(originType), {
+                OriginType = originType,
+                StatusEffectRowHandle = { RowName = FName(rowName) },
+                GetOriginType = function(self) return self.OriginType end,
+                GetDataHandle = function(self) return self.StatusEffectRowHandle end,
+            })
+        end
+
+        local function makePlayerSetup(psObj, pawnObj, cfg)
+            psObj.HasAuthority = function() return world.isHost end
+            psObj.PlayerId = cfg.playerId
+            psObj.GetPlayerName = function() return cfg.name end
+            psObj.PawnPrivate = pawnObj
+            psObj.Pawn = pawnObj
+            psObj.forceNetCalls = 0
+            psObj.ForceNetUpdate = function(self) self.forceNetCalls = self.forceNetCalls + 1 end
+
+            local entries = {}
+            for _, u in ipairs(cfg.upgrades or {}) do
+                entries[#entries + 1] = {
+                    UpgradeName = { Name = FName(u.name) },
+                    Tier = u.tier,
+                    StatusEffectID = { A = u.a or 1, B = 2, C = 3, D = 4 },
+                }
+            end
+
+            local upgComp = makeUObject("PlayerUpgradeComponent", "UpgComp_" .. cfg.name, {
+                GetOwner = function() return psObj end,
+                PlayerUpgrades = ueArray(entries),
+                LegacyEffects = ueArray(cfg.legacyEffects or {}),
+                onRepCalls = 0,
+                GetPerkCountBonus = function(self)
+                    -- 精确复刻反汇编 0x141949E20：若 Tier=0 条目残留在数组里，clamp(Tier-1,0,max) 仍错误返回 Tiers[1].Value！
+                    local bonus = 0
+                    for _, e in ipairs(self.PlayerUpgrades) do
+                        local r = upgradeRows[e.UpgradeName.Name:ToString()]
+                        if r and r.UpgradeType == 2 then
+                            local idx = math.max(1, math.min(e.Tier, #r.Tiers))
+                            bonus = bonus + r.Tiers[idx].Value
+                        end
+                    end
+                    return bonus
+                end,
+                GetTotalSpentPoints = function(self)
+                    local spent = 0
+                    for _, e in ipairs(self.PlayerUpgrades) do
+                        local rn = e.UpgradeName.Name:ToString()
+                        local skipNg = (world.newGamePlusLevel or 0) > 0 and rn == "MaxActiveMutations"
+                        local r = upgradeRows[rn]
+                        if r and not skipNg then
+                            local t = e.Tier or 0
+                            spent = spent + math.floor(t * (t + 1) / 2)
+                        end
+                    end
+                    return spent
+                end,
+                GetRemainingUpgradePoints = function(self)
+                    if gms.bUpgradesUnlocked then return 0 end
+                    return party.PersonalUpgradePoints - self:GetTotalSpentPoints()
+                end,
+                OnRep_PlayerUpgrades = function(self) self.onRepCalls = self.onRepCalls + 1 end,
+            })
+            psObj.PlayerUpgradeComponent = upgComp
+
+            local loadoutObjs = {}
+            for _, l in ipairs(cfg.loadouts or { { "P1", "P2", "P3", "P4", "P5" }, { "A1", "A2", "A3" } }) do
+                local plist = {}
+                for _, pn in ipairs(l) do plist[#plist + 1] = { Name = FName(pn) } end
+                loadoutObjs[#loadoutObjs + 1] = { Perks = ueArray(plist) }
+            end
+            local perkComp = makeUObject("PerkComponent", "PerkComp_" .. cfg.name, {
+                GetOwner = function() return psObj end,
+                MaxEquippedPerks = 2,
+                ActiveLoadout = cfg.activeLoadout or 0,
+                Loadouts = ueArray(loadoutObjs),
+                unequipCalls = {},
+                switchCalls = {},
+                GetMaxEquippedPerks = function(self)
+                    return self.MaxEquippedPerks + upgComp:GetPerkCountBonus()
+                end,
+                ServerSwitchLoadout = function(self, idx, notify)
+                    self.switchCalls[#self.switchCalls + 1] = { idx = idx, notify = notify }
+                    self.ActiveLoadout = idx
+                end,
+                ServerUnequipPerk = function(self, perkNameCrc)
+                    local pname = perkNameCrc.Name:ToString()
+                    self.unequipCalls[#self.unequipCalls + 1] = { loadout = self.ActiveLoadout, perk = pname }
+                    local ld = self.Loadouts[self.ActiveLoadout + 1]
+                    for idx = #ld.Perks, 1, -1 do
+                        if ld.Perks[idx].Name:ToString() == pname then
+                            table.remove(ld.Perks, idx)
+                            break
+                        end
+                    end
+                end,
+            })
+            psObj.PerkComponent = perkComp
+
+            if pawnObj then
+                local effects = {}
+                for _, e in ipairs(cfg.statusEffects or {}) do
+                    effects[#effects + 1] = makeEffect(e.rowName, e.origin)
+                end
+                local sec = makeUObject("StatusEffectComponent", "SEC_" .. cfg.name, {
+                    StatusEffects = ueArray(effects),
+                    removedRows = {},
+                    GetStatusEffects = function(self) return self.StatusEffects end,
+                    RemoveEffect = function(self, eff, broadcast)
+                        for idx = #self.StatusEffects, 1, -1 do
+                            if self.StatusEffects[idx] == eff then
+                                table.remove(self.StatusEffects, idx)
+                                self.removedRows[#self.removedRows + 1] = eff.StatusEffectRowHandle.RowName:ToString()
+                                break
+                            end
+                        end
+                    end,
+                })
+                local hc = makeUObject("HealthComponent", "HC_" .. cfg.name, {
+                    curHp = cfg.curHp or 145,
+                    GetCurrentHealth = function(self) return self.curHp end,
+                    GetMaxHealth = function()
+                        for _, eff in ipairs(sec.StatusEffects) do
+                            if eff.StatusEffectRowHandle.RowName:ToString() == "SE_Molar_HP_3" then return 145 end
+                        end
+                        return 100
+                    end,
+                    SetCurrentHealth = function(self, v) self.curHp = v end,
+                })
+                local sc = makeUObject("StaminaComponent", "SC_" .. cfg.name, {
+                    curStam = cfg.curStam or 120,
+                    GetCurrentStamina = function(self) return self.curStam end,
+                    GetMaxStamina = function()
+                        for _, eff in ipairs(sec.StatusEffects) do
+                            if eff.StatusEffectRowHandle.RowName:ToString() == "SE_Molar_Stam_2" then return 120 end
+                        end
+                        return 100
+                    end,
+                    ConsumeStamina = function(self, delta) self.curStam = self.curStam - delta end,
+                })
+                pawnObj.StatusEffectComponent = sec
+                pawnObj.HealthComponent = hc
+                pawnObj.StaminaComponent = sc
+                pawnObj.forceNetCalls = 0
+                pawnObj.ForceNetUpdate = function(self) self.forceNetCalls = self.forceNetCalls + 1 end
+            end
+
+            return { ps = psObj, pawn = pawnObj, upg = upgComp, perk = perkComp }
+        end
+
+        local hostPawn = world.mutationLocalPC.Pawn
+        local hostPs = world.mutationLocalPC.PlayerState
+        local guest1Pawn = world.teammates[2]
+        local guest1Ps = guest1Pawn.PlayerState
+        local guest2Pawn = makeUObject("SurvivalPlayerCharacter", "Guest2Pawn")
+        local guest2Ps = makeUObject("SurvivalPlayerState", "Guest2PS")
+        guest2Pawn.PlayerState = guest2Ps
+
+        local host = makePlayerSetup(hostPs, opts.hostDead and nil or hostPawn, {
+            playerId = 1,
+            name = "HostPete",
+            upgrades = opts.hostUpgrades or {
+                { name = "MaxHealth", tier = 3 },          -- 1+2+3 = 6
+                { name = "MaxStamina", tier = 2 },         -- 1+2 = 3
+                { name = "MaxActiveMutations", tier = 3 }, -- 1+2+3 = 6 (total 15)
+            },
+            statusEffects = opts.hostEffects or {
+                { rowName = "SE_Molar_HP_3", origin = 5 },
+                { rowName = "SE_Molar_Stam_2", origin = 5 },
+                { rowName = "SE_Armor_Ladybug", origin = 0 }, -- 装备增益，严禁误删
+            },
+            legacyEffects = opts.hostLegacyEffects or {},
+            activeLoadout = 1,
+            loadouts = {
+                { "P1", "P2", "P3", "P4", "P5" },
+                { "B1", "B2", "B3", "B4" },
+            },
+            curHp = 145,
+            curStam = 120,
+        })
+        local guest1 = makePlayerSetup(guest1Ps, guest1Pawn, {
+            playerId = 42,
+            name = "Alex",
+            upgrades = {
+                { name = "MaxHealth", tier = 2 },          -- 3
+                { name = "MaxActiveMutations", tier = 2 }, -- 3 (total 6)
+            },
+            statusEffects = {
+                { rowName = "SE_Molar_HP_2", origin = 5 },
+            },
+            loadouts = {
+                { "G1", "G2", "G3", "G4" },
+            },
+            curHp = 130,
+            curStam = 100,
+        })
+        local guest2 = makePlayerSetup(guest2Ps, guest2Pawn, {
+            playerId = 77,
+            name = "Bella",
+            upgrades = {
+                { name = "MaxStamina", tier = 2 }, -- 3
+            },
+            statusEffects = {
+                { rowName = "SE_Molar_Stam_2", origin = 5 },
+            },
+            loadouts = {
+                { "K1", "K2" },
+            },
+            curHp = 100,
+            curStam = 120,
+        })
+
+        world.gs.PlayerArray = ueArray({
+            makeRemoteUnrealParam(guest2Ps),
+            makeRemoteUnrealParam(hostPs),
+            makeRemoteUnrealParam(guest1Ps),
+        })
+        party.PartyMembers = ueArray({ hostPawn, guest1Pawn, guest2Pawn })
+
+        return {
+            gms = gms,
+            party = party,
+            host = host,
+            guest1 = guest1,
+            guest2 = guest2,
+            makePlayerSetup = makePlayerSetup,
+        }
+    end
+
+    runCase("L43: 房主 0 周目「返还我的普通乳牙」移除数组条目、撤增益钳位血耐、裁剪全部套装超额突变且幂等", function()
+        local ctx = molarWorld({ worldTag = "L43_RefundSelf" })
+        stepTick()
+
+        local stBefore = feedback()
+        assertEq(stBefore.spentMilkMolars, 15, "status.json 应准确上报房主已加点普通乳牙 15")
+        assertEq(stBefore.remainingMilkMolars, 5, "status.json 应准确上报房主剩余可用普通乳牙 5")
+        assertEq(stBefore.spentMegaMolars, 6, "status.json 应准确上报全队已加点高级乳牙 6")
+        assertEq(stBefore.remainingMegaMolars, 6, "status.json 应准确上报全队剩余可用高级乳牙 6")
+        assertEq(#stBefore.onlineTeammates, 2, "status.json 应上报 2 名在线队友（不含房主自身）")
+        assertEq(stBefore.onlineTeammates[1].name, "Alex", "在线队友列表应按名称稳定排序")
+        assertEq(stBefore.onlineTeammates[1].key, "pid:42", "在线队友应使用稳定 pid 键")
+
+        sendAction("refund_my_milk_molars")
+        stepTick()
+
+        assertEq(#ctx.host.upg.PlayerUpgrades, 0, "0 周目返还必须彻底移除数组条目而非保留 Tier=0")
+        assertEq(ctx.host.upg:GetPerkCountBonus(), 0, "移除数组条目后突变槽位加成必须精确归 0（无 +1 幽灵槽）")
+        assertEq(ctx.host.upg:GetTotalSpentPoints(), 0, "已花费普通乳牙点数必须归 0")
+        assertEq(ctx.host.upg:GetRemainingUpgradePoints(), 20, "全部 20 颗普通乳牙必须全额退还可用")
+        assertEq(ctx.host.upg.onRepCalls, 1, "应主动广播 OnRep_PlayerUpgrades 刷新房主 UI")
+        assertTrue(ctx.host.ps.forceNetCalls >= 1, "应调用 ForceNetUpdate 立即同步网络状态")
+
+        -- 仅移除 Upgrade 增益，保留装备增益，并钳位当前血量与耐力
+        local sec = ctx.host.pawn.StatusEffectComponent
+        assertEq(#sec.StatusEffects, 1, "应移除全部 2 条乳牙增益并保留 1 条装备增益")
+        assertEq(sec.StatusEffects[1].StatusEffectRowHandle.RowName:ToString(), "SE_Armor_Ladybug", "装备增益绝不能被误删")
+        assertEq(ctx.host.pawn.HealthComponent.curHp, 100, "生命上限回落后当前生命值必须钳位至新上限 100")
+        assertEq(ctx.host.pawn.StaminaComponent.curStam, 100, "耐力上限回落后当前耐力值必须钳位至新上限 100")
+
+        -- 全部突变套装（套装 0 的 5->2 与套装 1 的 4->2）均已静默裁剪并切回原激活套装 1
+        assertEq(#ctx.host.perk.Loadouts[1].Perks, 2, "套装 0 超出 2 格的尾部 3 个突变应自动卸下")
+        assertEq(ctx.host.perk.Loadouts[1].Perks[1].Name:ToString(), "P1", "套装 0 前 2 个突变应保留")
+        assertEq(ctx.host.perk.Loadouts[1].Perks[2].Name:ToString(), "P2", "套装 0 第 2 个突变应保留")
+        assertEq(#ctx.host.perk.Loadouts[2].Perks, 2, "套装 1 超出 2 格的尾部 2 个突变应自动卸下")
+        assertEq(ctx.host.perk.ActiveLoadout, 1, "裁剪完所有套装后必须静默切回原激活套装 1")
+        for _, sw in ipairs(ctx.host.perk.switchCalls) do
+            assertEq(sw.notify, false, "切套装裁剪必须静默（bDisplayPerksEquippedNotification=false）")
+        end
+
+        -- 绝不误伤队友或改写 bUpgradesUnlocked
+        assertEq(ctx.guest1.upg:GetTotalSpentPoints(), 6, "返还房主自身时绝不能触碰队友 1")
+        assertEq(ctx.guest2.upg:GetTotalSpentPoints(), 3, "返还房主自身时绝不能触碰队友 2")
+        assertEq(ctx.gms.bUpgradesUnlocked, false, "严禁改写 bUpgradesUnlocked（保成就）")
+
+        local stAfter = feedback()
+        assertEq(stAfter.spentMilkMolars, 0, "返还后 status.json 已加点应更新为 0")
+        assertEq(stAfter.remainingMilkMolars, 20, "返还后 status.json 可用普通乳牙应更新为 20")
+        assertContains(stAfter.lastMessage, "15 颗已加点普通乳牙", "状态提示应准确汇报返还点数")
+        assertContains(stAfter.lastMessage, "卸下 5 个超额已装备突变", "状态提示应准确汇报卸下突变数")
+
+        -- 重复点击幂等
+        sendAction("refund_my_milk_molars")
+        stepTick()
+        assertEq(ctx.host.upg.onRepCalls, 1, "已无消耗时再次点击不得重复写入或触发 OnRep")
+        assertContains(feedback().lastMessage, "暂无已加点的普通乳牙", "0 消耗时应提示无需返还")
+    end)
+
+    runCase("L44: 房主定向返还指定在线队友与全队返还普通乳牙（跳过离线/旁观，离线键安全拒绝）", function()
+        local ctx = molarWorld({ worldTag = "L44_TeamAndSingle" })
+        local offlinePs = makeUObject("SurvivalPlayerState", "PS_OfflineMolar", {
+            HasAuthority = function() return true end,
+            bIsInactive = true,
+        })
+        ctx.makePlayerSetup(offlinePs, nil, {
+            playerId = 99,
+            name = "OfflineGuy",
+            upgrades = { { name = "MaxHealth", tier = 2 } },
+        })
+        table.insert(world.gs.PlayerArray, makeRemoteUnrealParam(offlinePs))
+        stepTick()
+
+        -- 1. 定向仅返还队友 Alex（pid:42）：房主与队友 Bella 丝毫不动
+        sendAction("refund_player_milk_molars", "pid:42")
+        stepTick()
+        assertEq(ctx.guest1.upg:GetTotalSpentPoints(), 0, "指定队友 Alex 的普通乳牙应全部返还")
+        assertEq(#ctx.guest1.perk.Loadouts[1].Perks, 2, "指定队友 Alex 超额突变应自动裁剪至 2 格")
+        assertEq(ctx.host.upg:GetTotalSpentPoints(), 15, "定向洗队友时房主加点必须保持不变")
+        assertEq(ctx.guest2.upg:GetTotalSpentPoints(), 3, "定向洗 Alex 时队友 Bella 必须保持不变")
+        assertContains(feedback().lastMessage, "Alex", "反馈应包含目标队友名称")
+        assertContains(feedback().lastMessage, "6 颗已加点普通乳牙", "反馈应汇报队友 Alex 返还的 6 颗")
+
+        -- 2. 无效/离线队友键安全拦截
+        sendAction("refund_player_milk_molars", "pid:999")
+        stepTick()
+        assertContains(feedback().lastMessage, "已离线或不存在", "失效队友键应安全拒绝并提示")
+
+        -- 3. 全队返还：补洗剩余的房主与 Bella，已清零的 Alex 幂等跳过，离线玩家绝不触碰
+        sendAction("refund_all_milk_molars")
+        stepTick()
+        assertEq(ctx.host.upg:GetTotalSpentPoints(), 0, "全队返还后房主应归 0")
+        assertEq(ctx.guest2.upg:GetTotalSpentPoints(), 0, "全队返还后 Bella 应归 0")
+        assertEq(offlinePs.PlayerUpgradeComponent:GetTotalSpentPoints(), 3, "离线 bIsInactive 玩家绝不得被修改")
+        assertContains(feedback().lastMessage, "2/3 名在线玩家返还共 18 颗", "应精准统计本次实际返还人数（房主15+Bella3=18）")
+    end)
+
+    runCase("L45: 多周目 NG+ 保护（保留 PlayerUpgradesToNotReset 与 LegacyEffects，按计数仅撤本周期同名增益）", function()
+        -- 场景 A：显式 CustomLoadRestoreSettings[2].PlayerUpgradesToNotReset
+        local ctx = molarWorld({
+            worldTag = "L45_NGPlusExplicit",
+            ngPlusLevel = 2,
+            explicitNgPlusNotReset = true,
+            hostLegacyEffects = { { RowName = FName("SE_Molar_HP_3") } },
+            hostEffects = {
+                { rowName = "SE_Molar_HP_3", origin = 5 }, -- 上周目遗留 LegacyEffect 同名实例
+                { rowName = "SE_Molar_HP_3", origin = 5 }, -- 本周目新买 MaxHealth Tier 3 实例
+                { rowName = "SE_Molar_Stam_2", origin = 5 },
+            },
+        })
+        stepTick()
+        assertEq(feedback().newGamePlusLevel, 2, "status.json 应上报 NG+ 等级 2")
+        assertEq(ctx.host.upg:GetTotalSpentPoints(), 9, "NG+ 中 MaxActiveMutations 免重置不计入当前周目消耗（6+3=9）")
+
+        sendAction("refund_my_milk_molars")
+        stepTick()
+
+        assertEq(#ctx.host.upg.PlayerUpgrades, 1, "NG+ 必须保留免重置项 MaxActiveMutations")
+        assertEq(ctx.host.upg.PlayerUpgrades[1].UpgradeName.Name:ToString(), "MaxActiveMutations", "保留项应为 MaxActiveMutations")
+        assertEq(ctx.host.upg.PlayerUpgrades[1].Tier, 3, "MaxActiveMutations 等级保持 3")
+        assertEq(ctx.host.upg:GetPerkCountBonus(), 3, "NG+ 突变槽位加成保持 +3（共 5 格）")
+        assertEq(#ctx.host.perk.Loadouts[1].Perks, 5, "NG+ 保留 5 格槽位时，5 个已装备突变零卸下")
+        assertEq(#ctx.host.upg.LegacyEffects, 1, "NG+ LegacyEffects 历史周目永久增益绝不清空")
+        assertEq(ctx.host.upg:GetTotalSpentPoints(), 0, "本周期可退回普通乳牙消耗归 0")
+
+        -- 同名 SE_Molar_HP_3 只撤 1 条（保留 1 条上周目遗留增益），SE_Molar_Stam_2 撤掉
+        local sec = ctx.host.pawn.StatusEffectComponent
+        assertEq(#sec.StatusEffects, 1, "同名增益按计数仅撤销 1 条，必须保留上周目遗留的那 1 条")
+        assertEq(sec.StatusEffects[1].StatusEffectRowHandle.RowName:ToString(), "SE_Molar_HP_3", "保留下来的应为上周目遗留增益")
+        assertContains(feedback().lastMessage, "9 颗已加点普通乳牙", "NG+ 应退还本周期 9 颗")
+        assertContains(feedback().lastMessage, "NG+ 免重置项", "NG+ 提示应明确说明保留了免重置项")
+
+        -- 场景 B：GlobalSaveLoadData 未暴露时走 UpgradeType==Perk 兜底保护
+        local ctxFallback = molarWorld({
+            worldTag = "L45_NGPlusFallback",
+            ngPlusLevel = 1,
+            explicitNgPlusNotReset = false,
+        })
+        stepTick()
+        sendAction("refund_my_milk_molars")
+        stepTick()
+        assertEq(#ctxFallback.host.upg.PlayerUpgrades, 1, "兜底路径下 NG+ 仍必须保留 Perk 类型槽位升级")
+        assertEq(ctxFallback.host.upg.PlayerUpgrades[1].UpgradeName.Name:ToString(), "MaxActiveMutations", "兜底保留项为 MaxActiveMutations")
+        assertEq(#ctxFallback.host.perk.Loadouts[1].Perks, 5, "兜底路径下 5 个突变零卸下")
+    end)
+
+    runCase("L46: 房主「返还全队高级乳牙」清空 ItemStackUpgrades、全额退点、广播同步且幂等", function()
+        local ctx = molarWorld({ worldTag = "L46_PartyMega" })
+        stepTick()
+        assertEq(ctx.party:GetRemainingPartyUpgradePoints(), 6, "初始已花费 6 颗高级乳牙，剩余 6/12")
+
+        sendAction("refund_party_mega_molars")
+        stepTick()
+
+        assertEq(#ctx.party.ItemStackUpgrades, 0, "ItemStackUpgrades 必须清空")
+        assertEq(ctx.party:GetRemainingPartyUpgradePoints(), 12, "全部 12 颗高级乳牙点数必须全额退还")
+        assertEq(ctx.party.onRepCalls, 1, "应调用 OnRep_ItemStackUpgrades 刷新房主堆叠 UI")
+        assertTrue(world.gs.forceNetCalls >= 1, "应调用 GameState:ForceNetUpdate 立即同步全队客机")
+        assertEq(ctx.host.upg:GetTotalSpentPoints(), 15, "返还高级乳牙不得误动个人普通乳牙")
+        assertContains(feedback().lastMessage, "6 颗已加点高级乳牙", "应汇报本次返还的 6 颗高级乳牙")
+        assertContains(feedback().lastMessage, "12/12 颗", "应汇报退还后的总可用高级乳牙")
+
+        -- 再次点击幂等
+        sendAction("refund_party_mega_molars")
+        stepTick()
+        assertEq(ctx.party.onRepCalls, 1, "已无消耗时再次点击不得重复写盘或广播")
+        assertContains(feedback().lastMessage, "暂无已加点的高级乳牙", "0 消耗时应提示无需返还")
+    end)
+
+    runCase("L47: 客机、读档中、游乐场模式、全乳牙自动解锁与主菜单均严格零写入", function()
+        local ctx = molarWorld({ worldTag = "L47_Guards" })
+        stepTick()
+
+        -- 1. 联机客机：全部 4 条乳牙返还指令均零写入
+        world.isHost = false
+        for _, act in ipairs({
+            { "refund_my_milk_molars", "" },
+            { "refund_all_milk_molars", "" },
+            { "refund_player_milk_molars", "pid:42" },
+            { "refund_party_mega_molars", "" },
+        }) do
+            sendAction(act[1], act[2])
+            stepTick()
+            assertContains(feedback().lastMessage, "仅房主可执行", "客机执行 " .. act[1] .. " 必须拦截并提示")
+        end
+        assertEq(ctx.host.upg:GetTotalSpentPoints(), 15, "客机不得修改房主普通乳牙")
+        assertEq(ctx.guest1.upg:GetTotalSpentPoints(), 6, "客机不得修改队友普通乳牙")
+        assertEq(#ctx.party.ItemStackUpgrades, 2, "客机不得修改全队高级乳牙")
+        world.isHost = true
+
+        -- 2. 读档中与游乐场模式零写入
+        world.mutationLoading = true
+        sendAction("refund_my_milk_molars")
+        stepTick()
+        assertEq(ctx.host.upg:GetTotalSpentPoints(), 15, "读档中严禁写入")
+        world.mutationLoading = false
+
+        world.playgroundMode = true
+        sendAction("refund_party_mega_molars")
+        stepTick()
+        assertEq(#ctx.party.ItemStackUpgrades, 2, "游乐场模式严禁写入")
+        world.playgroundMode = false
+
+        -- 3. 全乳牙自动解锁模式（bUpgradesUnlocked=true）安全拦截
+        ctx.gms.bUpgradesUnlocked = true
+        sendAction("refund_my_milk_molars")
+        stepTick()
+        assertContains(feedback().lastMessage, "全乳牙自动解锁模式", "开启全乳牙自动解锁时应安全拦截")
+        ctx.gms.bUpgradesUnlocked = false
+
+        -- 4. 退回主菜单（未进入世界）零写入
+        world.inWorld = false
+        world.mutationViewport = makeUObject("GameViewportClient", "EmptyMolarVp", { GetWorld = function() return nil end })
+        stepTick()
+        sendAction("refund_my_milk_molars")
+        stepTick()
+        assertContains(feedback().lastMessage, "尚未进入生存存档", "主菜单应提示尚未进入存档")
+    end)
+
+    runCase("L48: 角色死亡未重生（Pawn==nil）安全返还且写回校验失败时如实报错", function()
+        -- 1. 房主死亡尚未重生（Pawn==nil）：仍应安全退点与裁剪套装，且不因 StatusEffectComponent 缺失崩溃
+        local ctxDead = molarWorld({ worldTag = "L48_DeadPawn", hostDead = true })
+        stepTick()
+        sendAction("refund_my_milk_molars")
+        stepTick()
+        assertEq(ctxDead.host.upg:GetTotalSpentPoints(), 0, "Pawn 为空时普通乳牙点数仍应全额退还")
+        assertEq(#ctxDead.host.perk.Loadouts[1].Perks, 2, "Pawn 为空时突变套装超额项仍应干净裁剪")
+        assertContains(feedback().lastMessage, "15 颗已加点普通乳牙", "Pawn 为空时应正常回报成功")
+
+        -- 2. 写回校验失败（GetTotalSpentPoints 未归零）：中止并如实报告异常，绝不谎报成功
+        local ctxBad = molarWorld({ worldTag = "L48_VerifyFail" })
+        ctxBad.host.upg.GetTotalSpentPoints = function() return 9 end
+        stepTick()
+        sendAction("refund_my_milk_molars")
+        stepTick()
+        assertContains(feedback().lastMessage, "部分中止", "写后校验不匹配时必须如实报告异常而非谎报成功")
     end)
 end
 

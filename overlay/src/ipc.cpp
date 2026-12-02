@@ -487,6 +487,25 @@ void IpcBridge::PollFilesOnWorker() {
                 rs->uncollectedMegaMolars = j.value("uncollectedMegaMolars", 0);
                 rs->totalMilkMolars = j.value("totalMilkMolars", 0);
                 rs->totalMegaMolars = j.value("totalMegaMolars", 0);
+                rs->spentMilkMolars = j.value("spentMilkMolars", 0);
+                rs->remainingMilkMolars = j.value("remainingMilkMolars", 0);
+                rs->spentMegaMolars = j.value("spentMegaMolars", 0);
+                rs->remainingMegaMolars = j.value("remainingMegaMolars", 0);
+                rs->newGamePlusLevel = j.value("newGamePlusLevel", 0);
+                if (auto itMates = j.find("onlineTeammates"); itMates != j.end() && itMates->is_array()) {
+                    rs->onlineTeammates.reserve(itMates->size());
+                    for (const auto& item : *itMates) {
+                        if (!item.is_object()) continue;
+                        OnlineTeammateMolarInfo mate;
+                        mate.key = item.value("key", "");
+                        mate.name = item.value("name", "");
+                        mate.spentMilkMolars = item.value("spentMilkMolars", 0);
+                        mate.remainingMilkMolars = item.value("remainingMilkMolars", 0);
+                        if (!mate.key.empty()) {
+                            rs->onlineTeammates.push_back(std::move(mate));
+                        }
+                    }
+                }
                 rs->catalogCount = j.value("catalogCount", 0);
                 rs->lootCompCount = j.value("lootCompCount", 0);
                 rs->stackSummary = j.value("stackSummary", "");

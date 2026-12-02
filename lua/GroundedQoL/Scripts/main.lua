@@ -17,6 +17,7 @@
 local UEHelpers = require("UEHelpers")
 local json = require("json")
 local Mutations = require("mutations")
+local MilkMolars = require("milk_molars")
 
 -- ============================================================
 -- 1. 路径初始化与原生 DX12/DX11 悬浮菜单 DLL 加载
@@ -4943,6 +4944,55 @@ local function unlockMutationsMax(unlockAllParty)
     end
 end
 
+--- 房主执行普通乳牙返还（纯 Lua 房主权威版，见 ADR-0009）。
+-- @param mode      "self" | "all" | "player"
+-- @param targetKey mode=="player" 时的目标在线队友键
+local function refundPersonalMilkMolars(mode, targetKey)
+    local okCall, okRefund, msg, stats = xpcall(
+        function()
+            return MilkMolars.refundPersonal(UEHelpers.GetGameViewportClient(), getSurvivalStatics(), mode, targetKey)
+        end,
+        function(err)
+            if debug and type(debug.traceback) == "function" then
+                return debug.traceback(tostring(err), 2)
+            end
+            return tostring(err)
+        end
+    )
+    if not okCall then
+        lastStatusMessage = "普通乳牙返还执行异常已中止，请查看 UE4SS.log。"
+        logInfo("普通乳牙返还异常中止: " .. tostring(okRefund))
+        return
+    end
+    lastStatusMessage = tostring(msg or "普通乳牙返还未返回结果。")
+    logInfo(lastStatusMessage)
+    if (not okRefund) and stats and type(stats.failedDetails) == "table" and #stats.failedDetails > 0 then
+        logInfo("普通乳牙返还异常详情: " .. table.concat(stats.failedDetails, " | "))
+    end
+end
+
+--- 房主执行全队共享高级乳牙返还（纯 Lua 房主权威版，见 ADR-0009）。
+local function refundPartyMegaMolars()
+    local okCall, _, msg = xpcall(
+        function()
+            return MilkMolars.refundPartyMega(UEHelpers.GetGameViewportClient(), getSurvivalStatics())
+        end,
+        function(err)
+            if debug and type(debug.traceback) == "function" then
+                return debug.traceback(tostring(err), 2)
+            end
+            return tostring(err)
+        end
+    )
+    if not okCall then
+        lastStatusMessage = "高级乳牙返还执行异常已中止，请查看 UE4SS.log。"
+        logInfo("高级乳牙返还异常中止: " .. tostring(msg))
+        return
+    end
+    lastStatusMessage = tostring(msg or "高级乳牙返还未返回结果。")
+    logInfo(lastStatusMessage)
+end
+
 --- 执行单条来自 C++ 悬浮菜单的一次性操作指令。
 local function executeSingleAction(act)
     local t = act.type
@@ -4998,6 +5048,14 @@ local function executeSingleAction(act)
         unlockMutationsMax(false)
     elseif t == "unlock_all_perks_max" then
         unlockMutationsMax(true)
+    elseif t == "refund_my_milk_molars" then
+        refundPersonalMilkMolars("self", nil)
+    elseif t == "refund_all_milk_molars" then
+        refundPersonalMilkMolars("all", nil)
+    elseif t == "refund_player_milk_molars" then
+        refundPersonalMilkMolars("player", tostring(act.payload or ""))
+    elseif t == "refund_party_mega_molars" then
+        refundPartyMegaMolars()
     elseif t == "refresh_catalog_soft" then
         -- 打开 Mod 菜单自动按需静默刷新（距上次扫描 >= 5 秒才执行，不覆盖状态栏提示，见 ADR-0004）
         local now = os.clock()
@@ -5090,7 +5148,28 @@ local function pollConfig()
 end
 
 --- 将当前世界状态、实时伤害/原版基准/死亡保护生效值及乳牙统计按脏检查原子写入 data/status.json（无变化时零写盘）。
-local function writeRuntimeStatus(inWorld, isHost, diffName, liveP, liveE, baseP, baseE, liveKeepInv, liveNoDurPenalty)
+local function writeRuntimeStatus(inWorld, isHost, diffName, liveP, liveE, baseP, baseE, liveKeepInv, liveNoDurPenalty, gs)
+    local spentMilk = 0
+    local remMilk = 0
+    local spentMega = 0
+    local remMega = 0
+    local ngPlusLevel = 0
+    local onlineTeammates = {}
+
+    if inWorld and isHost then
+        local okSum, sum = pcall(MilkMolars.getSummary, UEHelpers.GetGameViewportClient(), getSurvivalStatics(), gs)
+        if okSum and type(sum) == "table" then
+            spentMilk = tonumber(sum.spentMilkMolars) or 0
+            remMilk = tonumber(sum.remainingMilkMolars) or 0
+            spentMega = tonumber(sum.spentMegaMolars) or 0
+            remMega = tonumber(sum.remainingMegaMolars) or 0
+            ngPlusLevel = tonumber(sum.newGamePlusLevel) or 0
+            if type(sum.onlineTeammates) == "table" then
+                onlineTeammates = sum.onlineTeammates
+            end
+        end
+    end
+
     local encoded = json.encode({
         inWorld = inWorld,
         isHost = isHost,
@@ -5105,6 +5184,12 @@ local function writeRuntimeStatus(inWorld, isHost, diffName, liveP, liveE, baseP
         uncollectedMegaMolars = molarStats.unMega,
         totalMilkMolars = molarStats.totMilk,
         totalMegaMolars = molarStats.totMega,
+        spentMilkMolars = spentMilk,
+        remainingMilkMolars = remMilk,
+        spentMegaMolars = spentMega,
+        remainingMegaMolars = remMega,
+        newGamePlusLevel = ngPlusLevel,
+        onlineTeammates = json.array(onlineTeammates),
         catalogCount = #catalogList,
         lootCompCount = harvestBoostHits,
         stackSummary = lastStackSummary,
@@ -5245,7 +5330,7 @@ local function onGameThreadTick()
             -- 在世界句柄与设置刷新后再消费一次性操作指令，确保指令看到最新世界状态且反馈提示不被“正在加载”覆盖
             processActions()
 
-            writeRuntimeStatus(true, isHost, diffName, liveP, liveE, baseP, baseE, liveKeepInv, liveNoDurPenalty)
+            writeRuntimeStatus(true, isHost, diffName, liveP, liveE, baseP, baseE, liveKeepInv, liveNoDurPenalty, gs)
         else
             processActions()
             -- 退出存档返回主菜单时先无损还原常驻蓝图 CDO 与旧世界设置，再清空瞬态对象地址与防刷黑名单缓存（绝不清空 cdoGameModeBaselines）
