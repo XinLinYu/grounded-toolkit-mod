@@ -68,6 +68,10 @@ struct ModConfig {
     //    2 = 强制内置自绘候选条
     int imeCandidateMode = 0;
 
+    // 8. 自动检查更新偏好（检查时间戳与新版缓存独立存放在 data/update_state.json，见 ADR-0008）
+    bool autoCheckUpdate = true;
+    std::string ignoredUpdateVersion;
+
     std::vector<std::string> trackedIds;    ///< 用户勾选的自由追踪条目 ID 列表
 };
 

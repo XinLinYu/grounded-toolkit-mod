@@ -41,6 +41,7 @@
       - L35: 暂停菜单在线切换难度（中等 ↔ 简易 ↔ 哇哦）自动还原旧 CDO 并按新难度原版基准相对缩放
       - L36: 联机客机房主权威收口（严禁覆写本地伤害/秒建/死亡 CDO，仅同步免费制作与解锁配方并离图还原）
       - L37: UE4SS 热重载（Ctrl+R）同进程会话快照保护（CDO 游戏模式 + GlobalItemData 堆叠双免疫）与重启作废重采
+      - L38–L44: 本人突变解锁、当前存档绑定、共享奖励拦截、客机请求、GetAllQuests 普通表与独立反馈回归
 ]]
 
 -- ============================================================
@@ -480,6 +481,7 @@ local gameInstanceMock = makeUObject("SurvivalGameInstance", "GI", {
 
 package.loaded["UEHelpers"] = {
     GetGameInstance = function() return gameInstanceMock end,
+    GetGameViewportClient = function() return world.mutationViewport end,
     GetPlayerController = function()
         perfCounters.playerControllerQueries = perfCounters.playerControllerQueries + 1
         return world.inWorld and world.pc or nil
@@ -546,6 +548,11 @@ _G.StaticFindObject = function(path)
     end
     if path == "/Script/Maine.Default__SurvivalGameplayStatics" then
         return makeUObject("SurvivalGameplayStatics", path, {
+            GetSurvivalGameInstance = function() return gameInstanceMock end,
+            GetLocalSurvivalPlayerController = function() return world.mutationLocalPC end,
+            GetLocalSurvivalPlayerState = function() return world.mutationLocalPC.PlayerState end,
+            IsLoadingSave = function() return world.mutationLoading == true end,
+            IsPlaygroundMode = function() return false end,
             GetPlayerCharacterFromPlayerGuid = function(_, _gs, guid)
                 for _, ch in ipairs(world.teammates) do
                     local g = ch.PlayerGuid
@@ -3154,6 +3161,279 @@ runCase("L37: UE4SS 热重载（Ctrl+R）同进程会话基准快照双免疫（
     assertNear(patchedCdo.EnemyDamageMultiplier, 0.60, 0.0001, "重启新进程后怪物按新原版 0.60 * 1.0 = 0.60x 计算")
     assertEq(patchedEntries[1].val, 60, "重启新进程后堆叠按新原版 15 * 4 = 60 计算")
 end)
+
+do
+    local function ueArray(entries)
+        function entries:GetArrayNum() return #self end
+        return entries
+    end
+
+    -- 构造真实 UE4SS 4.0.0（30afe5ff）中 UFunction 返回 TArray<UObject*> 时每个元素的 RemoteUnrealParam 包装：
+    -- 仅暴露 get / Get / set / Set / type，不包含 IsValid / GetAddress / GetClass。
+    local function makeRemoteUnrealParam(innerObj)
+        local current = innerObj
+        return {
+            get = function() return current end,
+            Get = function() return current end,
+            set = function(_, v) current = v end,
+            Set = function(_, v) current = v end,
+            type = function() return "RemoteUnrealParam" end,
+        }
+    end
+
+    local function mutationWorld()
+        local gms = buildWorld({ worldTag = "MutationTest" })
+        gms.bPerksUnlocked = false
+        local ueWorld = makeUObject("World", "MutationWorld", { GameState = world.gs })
+        world.mutationViewport = makeUObject("GameViewportClient", "Viewport", { GetWorld = function() return ueWorld end })
+        world.mutationLocalPC = world.pc
+        world.mutationLocalPC.GetWorld = function() return ueWorld end
+        world.mutationLocalPC.IsLocalPlayerController = function() return true end
+        world.mutationLocalPC.HasAuthority = function() return world.isHost end
+        local host = world.mutationLocalPC.PlayerState
+        host.HasAuthority = function() return world.isHost end
+        local guestPawn = world.teammates[2]
+        local guest = guestPawn.PlayerState
+        guest.HasAuthority = function() return world.isHost end
+        -- 模拟房主进程中远端客机排在通用 helper 返回值第一位，验证仍能精准识别本机房主。
+        world.pc = makeUObject("SurvivalPlayerController", "PC_Guest", { Pawn = guestPawn, PlayerState = guest })
+
+        local recipes = makeUObject("DataTable", "Table_CraftingRecipes")
+        local function tier(reward)
+            return { Reward = { Recipes = ueArray(reward and { reward } or {}) } }
+        end
+        local rows = {
+            KillAxe = { Tiers = ueArray({ tier(), tier(), tier() }) },
+            MaxHealth = { Tiers = ueArray({ tier() }) },
+            DiscoverJuiceBoxes = { Tiers = ueArray({ tier({ DataTable = recipes, RowName = FName("SmoothieFiber") }) }) },
+        }
+        local names = { "KillAxe", "MaxHealth", "DiscoverJuiceBoxes" }
+        local perkTable = makeUObject("DataTable", "Table_Perks", {
+            GetRowNames = function() return names end,
+            FindRow = function(_, name) return rows[name] end,
+        })
+        gameInstanceMock.GlobalTableData = makeUObject("GlobalTableData", "GlobalTableData", {
+            PerksTable = perkTable,
+        })
+        local function status(name, rank, equipped)
+            return { PerkName = { Name = FName(name) }, Tier = rank, bEquipped = equipped }
+        end
+        local function component(owner, perkStatuses)
+            return makeUObject("PerkComponent", "PersonalPerks", {
+                GetOwner = function() return owner end,
+                Perks = ueArray(perkStatuses),
+                calls = 0,
+                ActiveLoadout = 1,
+                MaxEquippedPerks = 3,
+                UnlockPerkTier = function(self, handle, rank)
+                    assertTrue(inGameThreadDepth > 0, "突变写入必须在 GameThread")
+                    assertEq(handle.DataTable, perkTable, "原版接口应收到真实突变表的行句柄")
+                    local name = handle.RowName:ToString()
+                    assertEq(rank, #rows[name].Tiers - 1, "应一次授予 0 起算的原版最高阶")
+                    self.calls = self.calls + 1
+                    if self.reject == name then return end
+                    for _, entry in ipairs(self.Perks) do
+                        if entry.PerkName.Name:ToString() == name then entry.Tier = rank end
+                    end
+                end,
+            })
+        end
+        host.PerkComponent = component(host, {
+            status("KillAxe", 0, true), status("MaxHealth", -1, false), status("DiscoverJuiceBoxes", -1, false),
+        })
+        guest.PerkComponent = component(guest, {
+            status("KillAxe", 1, true), status("MaxHealth", 0, false), status("DiscoverJuiceBoxes", -1, false),
+        })
+        world.gs.PlayerArray = ueArray({
+            makeRemoteUnrealParam(guest),
+            makeRemoteUnrealParam(host),
+        })
+        return host.PerkComponent, guest.PerkComponent, gms, component, status
+    end
+
+    local function feedback()
+        return assert(readJsonFile(modDataDir .. "\\status.json"))
+    end
+
+    runCase("L38: 房主「解锁我的突变并满阶」直解全部突变、保留装备套装成就、不触碰队友且幂等", function()
+        local host, guest, gms = mutationWorld()
+        stepTick()
+        sendAction("unlock_my_perks_max")
+        stepTick()
+
+        assertEq(host.Perks[1].Tier, 2, "三阶突变应一次升至原版最高阶索引 2")
+        assertEq(host.Perks[2].Tier, 0, "未解锁的单阶突变应解锁至索引 0")
+        assertEq(host.Perks[3].Tier, 0, "带配方奖励的果汁盒突变不再拦死，应一并解锁")
+        assertEq(host.Perks[1].bEquipped, true, "已装备突变不能被卸下")
+        assertEq(host.Perks[2].bEquipped, false, "不得自动装备新突变")
+        assertEq(host.ActiveLoadout, 1, "不得切换突变套装")
+        assertEq(host.MaxEquippedPerks, 3, "不得篡改最大槽位")
+        assertEq(gms.bPerksUnlocked, false, "不得改写全局 bPerksUnlocked（保留原版生存模式与成就）")
+        assertEq(guest.calls, 0, "解锁我的突变时绝不修改联机队友")
+        assertEq(guest.Perks[1].Tier, 1, "队友原有突变阶数保持不变")
+        assertContains(feedback().lastMessage, "全部 3 项突变并满阶", "顶部状态栏应清晰反馈解锁数量")
+        assertContains(feedback().lastMessage, "本次更新 3 项", "应准确汇报本次更新项数")
+
+        -- 重复点击应完全幂等（0 次额外原版调用）
+        sendAction("unlock_my_perks_max")
+        stepTick()
+        assertEq(host.calls, 3, "重复点击不得重复触发 UnlockPerkTier")
+        assertContains(feedback().lastMessage, "已是最高阶", "全部满阶后再次点击应提示无需更新")
+    end)
+
+    runCase("L39: 房主「解锁全队突变并满阶」同步全队在线玩家、跳过离线/旁观并支持新队友后进幂等补齐", function()
+        local host, guest, _, component, status = mutationWorld()
+        -- 构造离线玩家（bIsInactive=true）与旁观者（bOnlySpectator=true），确保不被写入
+        local inactivePs = makeUObject("SurvivalPlayerState", "PS_Inactive", {
+            HasAuthority = function() return true end,
+            bIsInactive = true,
+        })
+        inactivePs.PerkComponent = component(inactivePs, { status("KillAxe", -1, false) })
+        local specPs = makeUObject("SurvivalPlayerState", "PS_Spectator", {
+            HasAuthority = function() return true end,
+            bOnlySpectator = true,
+        })
+        specPs.PerkComponent = component(specPs, { status("KillAxe", -1, false) })
+        world.gs.PlayerArray = ueArray({
+            makeRemoteUnrealParam(world.mutationLocalPC.PlayerState),
+            makeRemoteUnrealParam(world.teammates[2].PlayerState),
+            makeRemoteUnrealParam(inactivePs),
+            makeRemoteUnrealParam(specPs),
+        })
+
+        stepTick()
+        sendAction("unlock_all_perks_max")
+        stepTick()
+
+        assertEq(host.Perks[1].Tier, 2, "房主全部突变满阶")
+        assertEq(host.Perks[2].Tier, 0, "房主单阶突变满阶")
+        assertEq(host.Perks[3].Tier, 0, "房主果汁盒突变满阶")
+        assertEq(guest.Perks[1].Tier, 2, "在线队友 KillAxe 应升至满阶")
+        assertEq(guest.Perks[2].Tier, 0, "在线队友已满阶项保持不变")
+        assertEq(guest.Perks[3].Tier, 0, "在线队友果汁盒突变应升至满阶")
+        assertEq(guest.Perks[1].bEquipped, true, "保留在线队友已装备突变")
+        assertEq(guest.calls, 2, "队友仅更新 2 项未满突变（跳过已满的 MaxHealth）")
+        assertEq(inactivePs.PerkComponent.calls, 0, "离线 bIsInactive 玩家不得被写入")
+        assertEq(specPs.PerkComponent.calls, 0, "旁观者不得被写入")
+        assertContains(feedback().lastMessage, "全队 2 名在线玩家", "应回报在线全队人数")
+        assertContains(feedback().lastMessage, "共更新 5 项", "房主 3 项 + 队友 2 项 = 共更新 5 项")
+
+        -- 模拟新朋友中途加入房间：房主再点一次全队按钮，老队友 0 写入，只补齐新队友
+        local latePs = makeUObject("SurvivalPlayerState", "PS_LateJoiner", {
+            HasAuthority = function() return true end,
+        })
+        latePs.PerkComponent = component(latePs, {
+            status("KillAxe", -1, false), status("MaxHealth", -1, false), status("DiscoverJuiceBoxes", -1, false),
+        })
+        world.gs.PlayerArray = ueArray({
+            makeRemoteUnrealParam(world.mutationLocalPC.PlayerState),
+            makeRemoteUnrealParam(world.teammates[2].PlayerState),
+            makeRemoteUnrealParam(latePs),
+        })
+        sendAction("unlock_all_perks_max")
+        stepTick()
+
+        assertEq(host.calls, 3, "老房主应保持 0 次额外写入")
+        assertEq(guest.calls, 2, "老队友应保持 0 次额外写入")
+        assertEq(latePs.PerkComponent.calls, 3, "新加入队友的 3 项突变应全部补至满阶")
+        assertEq(latePs.PerkComponent.Perks[1].Tier, 2, "新队友三阶突变满阶")
+        assertContains(feedback().lastMessage, "为 1 名玩家共更新 3 项", "应精准反馈仅更新新进队友")
+
+        -- 全队都已满阶后再次点击
+        sendAction("unlock_all_perks_max")
+        stepTick()
+        assertEq(latePs.PerkComponent.calls, 3, "全部满阶后再次点击应零写入")
+        assertContains(feedback().lastMessage, "均已是最高阶", "应提示全队无需更新")
+    end)
+
+    runCase("L40: 客机、读档中、游乐场模式与主菜单均严格零写入", function()
+        local host, guest = mutationWorld()
+        stepTick()
+
+        -- 1. 联机客机（HasAuthority == false）：无论点击我的还是全队都必须严格零写入
+        world.isHost = false
+        sendAction("unlock_my_perks_max")
+        stepTick()
+        assertEq(host.calls, 0, "客机点我的突变必须零写入")
+        assertContains(feedback().lastMessage, "仅房主可执行", "客机应收到由房主操作的明确提示")
+
+        sendAction("unlock_all_perks_max")
+        stepTick()
+        assertEq(host.calls, 0, "客机点全队突变必须零写入")
+        assertEq(guest.calls, 0, "客机点全队突变不得触碰队友")
+        assertContains(feedback().lastMessage, "仅房主可执行", "客机应收到由房主操作的明确提示")
+        world.isHost = true
+
+        -- 2. 读档中与游乐场模式必须零写入
+        world.mutationLoading = true
+        sendAction("unlock_my_perks_max")
+        stepTick()
+        assertEq(host.calls, 0, "读档中必须零写入")
+        assertContains(feedback().lastMessage, "正在加载", "应提示存档正在加载")
+        world.mutationLoading = false
+
+        -- 3. 退回主菜单（未进入世界）必须零写入
+        world.inWorld = false
+        world.mutationViewport = makeUObject("GameViewportClient", "EmptyViewport", { GetWorld = function() return nil end })
+        stepTick()
+        sendAction("unlock_all_perks_max")
+        stepTick()
+        assertEq(host.calls, 0, "主菜单点击必须零写入")
+        assertContains(feedback().lastMessage, "尚未进入生存存档", "主菜单应提示尚未进入存档")
+    end)
+
+    runCase("L41: 原版升阶未生效或运行异常时中止并如实报告，绝不谎报成功", function()
+        local host = mutationWorld()
+        host.reject = "MaxHealth"
+        stepTick()
+        sendAction("unlock_my_perks_max")
+        stepTick()
+
+        assertEq(host.Perks[1].Tier, 2, "失败前成功的项保持原版升阶结果")
+        assertEq(host.Perks[2].Tier, -1, "被原版拒绝的项未改变")
+        assertEq(host.calls, 2, "遇到失败项应立即中止，不继续写后续突变")
+        assertContains(feedback().lastMessage, "部分中止", "应如实报告部分中止")
+        assertContains(feedback().lastMessage, "UE4SS.log", "应引导查看 UE4SS.log 排查详情")
+    end)
+
+    runCase("L42: 联机全队冒烟边界（PartyMembers 兜底去重、未知词条容错、单客机未就绪隔离与零旧字段）", function()
+        local host, guest, _, component, status = mutationWorld()
+        -- 1. 故意让 PlayerArray 仅含房主，验证从 PartyMembers 兜底收集在线客机且不重复处理房主
+        world.gs.PlayerArray = ueArray({ makeRemoteUnrealParam(world.mutationLocalPC.PlayerState) })
+        -- 2. 给房主塞入一条 PerksTable 中不存在的未知词条，验证 pcall 容错跳过而不阻断有效突变
+        table.insert(host.Perks, status("DeprecatedUnknownPerk", -1, false))
+        -- 3. 构造一名尚在加载中的客机（Perks 为空），验证不会阻断房主与已就绪客机，并回报带玩家名的部分中止
+        local loadingGuestPs = makeUObject("SurvivalPlayerState", "PS_LoadingGuest", {
+            HasAuthority = function() return true end,
+            GetPlayerName = function() return "FriendLoading" end,
+        })
+        loadingGuestPs.PerkComponent = component(loadingGuestPs, {})
+        table.insert(world.gs.PlayerArray, makeRemoteUnrealParam(loadingGuestPs))
+
+        stepTick()
+        sendAction("unlock_all_perks_max")
+        stepTick()
+
+        assertEq(host.Perks[1].Tier, 2, "房主有效突变应全部满阶")
+        assertEq(host.Perks[2].Tier, 0, "房主单阶突变应满阶")
+        assertEq(host.Perks[3].Tier, 0, "房主果汁盒突变应满阶")
+        assertEq(guest.Perks[1].Tier, 2, "经 PartyMembers 兜底发现的已就绪客机也应满阶")
+        assertEq(guest.Perks[3].Tier, 0, "客机果汁盒突变应满阶")
+        assertContains(feedback().lastMessage, "部分中止", "存在未就绪客机时应如实提示部分中止")
+        assertContains(feedback().lastMessage, "已更新 2 名玩家", "房主与已就绪客机均已成功更新")
+
+        -- 4. 验证客机态 status.json 干净无旧协议残留字段（mutationTarget/mutationBlockReason 等已彻底移除）
+        world.isHost = false
+        stepTick()
+        local clientSt = feedback()
+        assertEq(clientSt.inWorld, true, "客机在存档中应上报 inWorld=true")
+        assertEq(clientSt.isHost, false, "客机应上报 isHost=false")
+        assertEq(clientSt.mutationTarget, nil, "不应残留旧 mutationTarget 字段")
+        assertEq(clientSt.mutationBlockReason, nil, "不应残留旧 mutationBlockReason 字段")
+        assertEq(clientSt.mutationFeedback, nil, "不应残留旧 mutationFeedback 字段")
+        world.isHost = true
+    end)
+end
 
 -- 清理本次测试在 lua/GroundedQoL/data 下产生的临时 JSON 文件
 os.remove(modDataDir .. "\\config.json")

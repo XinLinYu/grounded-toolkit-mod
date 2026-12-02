@@ -13,6 +13,15 @@ project(GroundedQoLOverlay LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# 读取仓库根目录 VERSION 作为版本号单一事实来源，变更时自动触发重新配置
+set(GQOL_VERSION_FILE "${CMAKE_CURRENT_SOURCE_DIR}/../VERSION")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${GQOL_VERSION_FILE}")
+file(READ "${GQOL_VERSION_FILE}" GQOL_APP_VERSION)
+string(STRIP "${GQOL_APP_VERSION}" GQOL_APP_VERSION)
+if (NOT GQOL_APP_VERSION)
+    message(FATAL_ERROR "VERSION file is empty: ${GQOL_VERSION_FILE}")
+endif()
+
 # 静态链接 MSVC 运行时，便于直接分发给联机队友无需额外装 VC++ 运行库
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
@@ -49,6 +58,8 @@ add_library(GroundedQoLOverlay SHARED
     src/dx11_hook.cpp
     src/overlay_ui.h
     src/overlay_ui.cpp
+    src/update_checker.h
+    src/update_checker.cpp
     ${IMGUI_SOURCES}
     ${MINHOOK_SOURCES}
 )
@@ -67,6 +78,7 @@ target_compile_definitions(GroundedQoLOverlay PRIVATE
     UNICODE
     _UNICODE
     IMGUI_DEFINE_MATH_OPERATORS
+    GQOL_APP_VERSION="${GQOL_APP_VERSION}"
 )
 
 if (MSVC)
@@ -82,6 +94,8 @@ target_link_libraries(GroundedQoLOverlay PRIVATE
     gdi32
     imm32
     ole32
+    shell32
+    winhttp
 )
 
 # 目标二：DX12/DX11 自动化回归测试宿主程序

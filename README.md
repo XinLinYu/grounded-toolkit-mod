@@ -38,7 +38,7 @@
   &nbsp;·&nbsp;
   <a href="#screenshots"><strong>Screenshots / 功能截图</strong></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/XinLinYu/grounded-toolkit-mod/releases/latest"><strong>⬇️ Download v1.1.2 / 下载最新版</strong></a>
+  <a href="https://github.com/XinLinYu/grounded-toolkit-mod/releases/latest"><strong>⬇️ Download v1.2.0 / 下载最新版</strong></a>
 </p>
 
 </div>
@@ -47,9 +47,9 @@
 
 <a id="screenshots"></a>
 
-## Feature Screenshots (`v1.1.2`) · 最新版本功能截图预览
+## Feature Screenshots · 功能界面预览
 
-> Press **`Insert`** or **`F8`** in-game to open the overlay menu (`v1.1.2`) · 游戏内按 **`Insert`** 或 **`F8`** 随时呼出功能菜单
+> Press **`Insert`** or **`F8`** in-game to open the overlay menu · 游戏内按 **`Insert`** 或 **`F8`** 随时呼出功能菜单
 
 | Stack, Combat Damage & Harvest Multipliers<br />核心倍率：堆叠上限 / 战斗伤害 / 采集入包与搬运 | Instant Free Build, Free Craft & Death Protection<br />无材料秒建 / 免费制作 / 死亡保包与一键找包 |
 | :---: | :---: |
@@ -113,6 +113,10 @@ Every multiplier and toggle can be adjusted live in-game without ever switching 
   - **Recover My Backpacks**: Automatically wakes unloaded distant death backpacks, strictly skips demolished building/chest loot bags and empty bags, and arranges your non-empty backpacks in a clean fan formation right in front of you.
   - **Recover Team Backpacks**: In co-op, the host can teleport every online teammate's death backpacks directly to their own feet (offline players' bags are delivered to the host).
 
+#### 7. One-Click Max Mutations & Built-In Update Check
+- **One-Click Unlock & Max Mutations (Host Authority, [ADR-0007](./docs/adr/0007-host-authority-mutation-unlock.md))**: Unlock and upgrade all mutations to their vanilla maximum tier for yourself (`解锁我的突变并满阶`) or all currently online teammates (`解锁全队突变并满阶`) directly in Tab 1. Replicates natively to unmodded and crossplay teammates, preserves equipped mutations, loadouts, slots, and Steam achievements, and persists cleanly with the save.
+- **About Tab & Non-Blocking Update Check ([ADR-0008](./docs/adr/0008-overlay-update-check-and-external-browser.md))**: Silent background check against GitHub Releases (6-hour local cooldown, toggleable, manual refresh, release summary preview, per-version ignore) with clickable repository/release links that open in your external default browser.
+
 ---
 
 <a id="en-install"></a>
@@ -121,13 +125,13 @@ Every multiplier and toggle can be adjusted live in-game without ever switching 
 
 | Requirement | Supported |
 | :--- | :--- |
-| **Latest Mod Version** | `v1.1.2` |
+| **Latest Mod Version** | `v1.2.0` |
 | **Game Version** | Steam **Grounded `v1.4.7`** |
 | **Operating System** | Windows 10 / Windows 11 (64-bit) |
 | **Graphics API** | DirectX 12 (default) & DirectX 11 (auto fallback) |
 | **Extra Runtimes** | None required (MSVC runtime statically linked `/MT`, RE-UE4SS bundled) |
 
-1. Download the latest portable archive **`GroundedQoL_v1.1.2.zip`** from the [GitHub Releases page](https://github.com/XinLinYu/grounded-toolkit-mod/releases/latest).
+1. Download the latest portable archive **`GroundedQoL_v1.2.0.zip`** from the [GitHub Releases page](https://github.com/XinLinYu/grounded-toolkit-mod/releases/latest).
 2. In Steam, right-click **Grounded** → **Manage** → **Browse local files**, and open:
    ```text
    Grounded\Maine\Binaries\Win64\
@@ -154,6 +158,9 @@ Wait **2–3 seconds** after loading a save for the initial world scan to comple
 1. **Core Multipliers & Free Mode (`核心倍率与免材设置`)**: Stack multiplier, player/enemy combat damage multipliers (`Base -> Live`), harvest & hauling multipliers, instant free build/craft, death protection, and one-click backpack recovery. All settings persist automatically.
 2. **M-Map Tracker (`“M” 地图追踪`)**: Toggle Milk Molars, Mega Milk Molars, SCA.B, collected molars, persistent pin labels, legend, icon scale, Unlock All Surveyors, and search the full catalog in English or Chinese.
 3. **Shortcuts & Co-op Guide (`快捷键与联机说明`)**: Quick hotkey reference, Hybrid IME candidate bar mode (`Auto / System Native / Built-in Self-Drawn`), and co-op host/client behavior notes.
+4. **About & Auto Update Check (`关于`)**: Author attribution (`XinLinYu`), MIT license, clickable GitHub repository / Releases / Issues links (opens in your external default browser), and background automatic stable-release update checking with 6-hour local cooldown, manual refresh, release summary preview, and per-version ignore ([ADR-0008](./docs/adr/0008-overlay-update-check-and-external-browser.md)).
+
+**One-click max mutations (Host Authority):** Open Section `6. 突变一键解锁并满阶` in Tab 1 to unlock and max all mutations for yourself (`解锁我的突变并满阶`) or all currently online players in the session (`解锁全队突变并满阶`). Changes replicate natively to guests (even without the mod or on crossplay platforms), keep equipped loadouts/slots and Steam achievements intact, and persist when saved. See [ADR-0007](./docs/adr/0007-host-authority-mutation-unlock.md).
 
 ---
 
@@ -170,13 +177,14 @@ Wait **2–3 seconds** after loading a save for the initial world scan to comple
 | **Instant Build & Build All Blueprints** | **Shared with entire team** | Host-controlled (grayed out on clients); blueprints placed by teammates also complete instantly |
 | **Keep Inventory & No Durability Penalty** | **Shared with entire team** | Host-controlled (grayed out on clients); protects the whole squad without locking achievements |
 | **One-Click Backpack Recovery** | **Host can recover team bags** | Host-controlled; "Recover Team Backpacks" teleports each online player's bags to their own feet |
+| **One-Click Max Mutations** | **Shared with entire team** | Host-controlled (grayed out on clients); unlocks & maxes all mutations for self or all online teammates (including unmodded/crossplay) and saves permanently |
 | **Map Waypoints & Resource Surveyor Heatmap** | **Shared with entire team** | Uses native multiplayer sync; visible directly on teammates' maps |
 | **Free Workbench / Inventory Crafting** | **Host only (clients need mod)** | Unmodded clients' Craft buttons stay disabled when missing mats; host can craft items for the team, or clients can install the same zip and toggle it |
 | **Item Stack Size Multiplier** | **Recommended for teammates** | Host and chests use expanded stacks, but unmodded clients' local UI caps manual splits at vanilla limits; installing the same zip with matching multiplier syncs cleanly |
 | **M-Map Molars & Custom Resource Tracker** | **Independent per client (Molars shared)** | Teammates who install the zip get their own independent tracker list (clients track full-map foliage plus synced nearby nodes/creatures/chests); Milk Molars & SCA.B sync natively across the team |
 
 > [!TIP]
-> **Co-op Tip:** Simply share `GroundedQoL_v1.1.2.zip` with your teammates and have them extract it into `Maine\Binaries\Win64\` for a fully synchronized stack size, free crafting, and independent M-Map radar experience.
+> **Co-op Tip:** Simply share `GroundedQoL_v1.2.0.zip` with your teammates and have them extract it into `Maine\Binaries\Win64\` for a fully synchronized stack size, free crafting, and independent M-Map radar experience.
 
 ---
 
@@ -194,7 +202,7 @@ After loading a save, the mod waits ~2.5 seconds for world actors to finish stre
 Ensure both `dwmapi.dll` and the `ue4ss` folder are placed directly inside `...\Grounded\Maine\Binaries\Win64\` (next to `Maine-Win64-Shipping.exe`), not in the game's root folder or an extra nested subfolder.
 
 **Q4: How do I cleanly uninstall? Will it affect my save files?**  
-Your save files are never altered or corrupted. Close the game and delete `dwmapi.dll` and the `ue4ss` folder from `Maine\Binaries\Win64\` to restore a 100% vanilla installation.
+Close the game and remove `dwmapi.dll` and the `ue4ss` folder from `Maine\Binaries\Win64\` to uninstall the mod. Uninstalling does not undo mutation ranks already saved by the game.
 
 ---
 
@@ -202,7 +210,20 @@ Your save files are never altered or corrupted. Close the game and delete `dwmap
 
 ### Changelog
 
-#### `v1.1.2` (Latest — Zero-Compounding Damage Baseline, Hot-Reload Snapshot & Host Authority)
+#### `v1.2.0` (Latest — One-Click Max Mutations & Built-In Update Check)
+- **One-Click Unlock & Max Mutations (Host Authority, [ADR-0007](./docs/adr/0007-host-authority-mutation-unlock.md))**:
+  - Added Section `6. 突变一键解锁并满阶` in Tab 1 with **Unlock My Mutations** (`解锁我的突变并满阶`) and **Unlock Team Mutations** (`解锁全队突变并满阶`).
+  - Iterates `PerksTable` via native `UPerkComponent::UnlockPerkTier(rowHandle, maxTier)` on the host, replicating natively to online teammates (including unmodded and crossplay players) and persisting with the save while preserving equipped mutations, loadouts, slots, and Steam achievements.
+- **About Tab, External Browser Links & Background Auto Update Check ([ADR-0008](./docs/adr/0008-overlay-update-check-and-external-browser.md))**:
+  - Added the `关于` (About) tab showing mod version, author attribution, MIT license, clickable GitHub/Releases/Issues links (opened safely in the external default browser), and a non-blocking WinHTTP GitHub Releases checker with 6-hour cooldown, manual check, release summary preview, and per-version ignore.
+- **Single Source of Truth `VERSION` & Expanded Regression Suite**:
+  - Unified version metadata in root `VERSION` (consumed by CMake, Lua, and `deploy.ps1`).
+  - Expanded automated regression tests to **43 Lua cases (`L1–L42` incl. `L5a`)** plus DX12/DX11 C++ overlay tests covering mutation unlock and update check flows.
+
+<details>
+<summary><strong>Earlier Releases (<code>v1.1.2</code>, <code>v1.1.1</code> &amp; <code>v1.1.0</code>)</strong></summary>
+
+#### `v1.1.2` (Zero-Compounding Damage Baseline, Hot-Reload Snapshot & Host Authority)
 - **Eliminated Cross-Reload Damage Multiplier Compounding & Switch Restore Failure ([ADR-0001](./docs/adr/0001-in-place-gamemode-settings.md))**:
   - Identified that built-in difficulties (Mild / Medium / Whoa!) share persistent Blueprint **CDOs** (e.g., `Default__BP_NormalModeSettings_C`) across save reloads. All 7 managed fields on `USurvivalGameModeSettings` now keep permanent process-lifetime CDO vanilla baselines and automatically restore previous CDOs on return to main menu, in-game difficulty switch, or toggle off.
 - **Process-Session Baseline Snapshot for UE4SS Hot-Reload Immunity**:
@@ -211,9 +232,6 @@ Your save files are never altered or corrupted. Close the game and delete `dwmap
   - Clients skip mutating host-only CDOs (damage, instant build, death protection) with matching disabled controls and clear host-authority notices.
   - Added clear `Base -> Live` damage readout, fixed `1.25x` preset label display, and added `0.5x / 0.75x / 1x / 1.5x / 2x` quick presets for enemy damage.
 - **Regression Suite Expanded to 38 Lua Cases (`L1–L37` incl. `L5a`) + DX12/DX11 C++ Tests**, alongside updated [GLOSSARY.md](./GLOSSARY.md) and ADRs.
-
-<details>
-<summary><strong>Earlier Releases (<code>v1.1.1</code> &amp; <code>v1.1.0</code>)</strong></summary>
 
 #### `v1.1.1` (Stability & Low-Level Hardening)
 - **Eliminated Long-Session Random Crashes ([ADR-0006](./docs/adr/0006-gamethread-only-lua-scheduler.md))**: Removed `LoopAsync` cross-thread scheduling to prevent UE4SS 4.x `m_hook_lua` stack races (`0xC0000005` / `0xC0000374`); migrated to 100% single-threaded `LoopInGameThreadWithDelay` execution.
@@ -237,16 +255,17 @@ Your save files are never altered or corrupted. Close the game and delete `dwmap
 #### Repository Structure
 ```text
 .
+├── VERSION                     # Single source of truth for Mod version (read by CMake, Lua, and deploy.ps1)
 ├── GLOSSARY.md                 # Domain glossary (vanilla baselines, host authority, pickup multiplier, etc.)
 ├── docs/
-│   ├── adr/                    # Architecture Decision Records (ADR-0001 ~ ADR-0006)
+│   ├── adr/                    # Architecture Decision Records (ADR-0001 ~ ADR-0008)
 │   └── images/                 # Latest v1.1.2 feature showcase screenshots
 ├── lua/
-│   ├── GroundedQoL/Scripts/    # UE4SS Lua logic layer (GameThread-only scheduler, CDO baseline guard, pickup/hauling hooks, map scanner)
-│   └── tests/                  # Offline Lua regression suite (38 test cases L1~L37 incl. L5a)
+│   ├── GroundedQoL/Scripts/    # UE4SS Lua logic layer (GameThread-only scheduler, CDO baseline guard, pickup/hauling hooks, mutations, map scanner)
+│   └── tests/                  # Offline Lua regression suite (43 test cases L1~L42 incl. L5a)
 ├── overlay/
 │   ├── CMakeLists.txt          # CMake x64 Release build (statically linked /MT)
-│   ├── src/                    # C++ DX12/DX11 Dear ImGui overlay, hybrid IME & Slate FGeometry M-Map renderer
+│   ├── src/                    # C++ DX12/DX11 Dear ImGui overlay, update checker, hybrid IME & Slate FGeometry M-Map renderer
 │   └── tests/                  # Real DX12 / DX11 SwapChain automated regression test host
 ├── third_party/                # Dear ImGui & MinHook (Git submodules) + nlohmann/json
 └── deploy.ps1                  # One-click Release x64 build, game deployment & portable zip packager
@@ -258,7 +277,7 @@ git clone --recursive https://github.com/XinLinYu/grounded-toolkit-mod.git
 ```
 Prerequisites: Visual Studio 2022 / 2026 (C++ Desktop workload + CMake), Windows 10/11 SDK, and RE-UE4SS compatible with Grounded `v1.4.7`.
 ```powershell
-# Build Release x64, deploy to Grounded, and package dist/GroundedQoL_v1.1.2.zip
+# Build Release x64, deploy to Grounded, and package dist/GroundedQoL_v1.2.0.zip
 powershell -ExecutionPolicy Bypass -File .\deploy.ps1 -GameDir "G:\SteamLibrary\steamapps\common\Grounded"
 
 # Run automated regression tests
@@ -340,15 +359,19 @@ lua.exe .\lua\tests\lua_regression_test.lua
   - **一键找回我的背包**：自动唤醒远距离尚未流式加载的掉落背包，严格排除建筑/储物箱拆毁产生的战利品袋与已空背包，将属于你的全部非空掉落背包在**你正前方地面以小扇形错开摆放**（防碰撞弹飞），按 `E` 即可当场拾取；
   - **找回全队背包（各回本人脚边）**：多人联机时由房主一键把每位在线队友的掉落背包瞬移到各自正前方地面（离线玩家的背包自动送至房主脚边方便代收）。
 
+#### 7. 突变一键解锁并满阶与内置自动更新检查
+- **突变一键解锁并满阶（房主权威，见 [ADR-0007](./docs/adr/0007-host-authority-mutation-unlock.md)）**：在菜单第一页「6. 突变一键解锁并满阶」支持一键点击「解锁我的突变并满阶」或「解锁全队突变并满阶」。通过游戏原版逐项升阶接口由房主写入并原生同步给全队在线队友（含未装 Mod 或跨平台队友）且随存档永久保存，完整保留当前已装备突变、套装、槽位与 Steam 成就。
+- **关于页与静默自动检查更新（见 [ADR-0008](./docs/adr/0008-overlay-update-check-and-external-browser.md)）**：菜单新增「关于」页签，展示当前版本、作者署名、MIT 协议与可点击外链（自动拉起系统默认浏览器并支持复制链接）；内置后台非阻塞 GitHub Releases 自动检查更新（6 小时本地冷却、可开关、支持手动立即检查、更新摘要预览与按版本忽略）。
+
 ---
 
 <a id="zh-install"></a>
 
 ### 适用版本与安装方法
 
-- **当前最新版本**：`v1.1.2`（适配 Steam 版 Grounded `v1.4.7`，兼容 DirectX 12 与 DirectX 11，支持 Windows 10 / 11 64 位）。
+- **当前最新版本**：`v1.2.0`（适配 Steam 版 Grounded `v1.4.7`，兼容 DirectX 12 与 DirectX 11，支持 Windows 10 / 11 64 位）。
 - **安装步骤（3 步完成，无需额外运行库）**：
-  1. 前往本仓库的 [Releases 页面](https://github.com/XinLinYu/grounded-toolkit-mod/releases/latest) 下载最新版绿色安装包 `GroundedQoL_v1.1.2.zip`。
+  1. 前往本仓库的 [Releases 页面](https://github.com/XinLinYu/grounded-toolkit-mod/releases/latest) 下载最新版绿色安装包 `GroundedQoL_v1.2.0.zip`。
   2. 在 Steam 库中右键点击 **Grounded** → **管理** → **浏览本地文件**，依次进入目录：
      ```text
      Grounded\Maine\Binaries\Win64\
@@ -376,6 +399,9 @@ lua.exe .\lua\tests\lua_regression_test.lua
 1. **核心倍率与免材设置**：调整物品堆叠倍率、玩家/怪物伤害倍率、采集数量倍率、无材料秒建与免费制作，以及**死亡背包保留、免除死亡耐久惩罚与一键找回背包**。所有配置修改会自动保存，下次进游戏直接沿用。
 2. **“M” 地图追踪（乳牙 & 全资源）**：开关普通乳牙、高级乳牙、SCA.B 配色、图标大小与常驻标签；下方搜索框已完整支持 **Windows 微软拼音 / 搜狗 / 微信 / 小狼毫等中文输入法及候选字展示**（支持中英文混合检索，如 `薄荷`、`狼蛛`、`橡果`、`石英`、`树液`），勾选追踪或点右侧 `原版热区(全队)` 即可调用游戏原版扫描仪。
 3. **快捷键与联机说明**：游戏内随时查阅操作提示、切换**输入法候选框模式**（`自动 / 强制系统原生 / 强制内置自绘`）以及查看联机注意事项。
+4. **关于**：展示当前版本、作者署名（`XinLinYu`）、MIT 协议与 GitHub 仓库/下载/反馈外链（点击直接唤起系统外部默认浏览器并支持复制链接），内置启动静默自动检查更新（6 小时本地冷却、可开关、支持手动立即检查、精简更新摘要预览与按版本忽略，详见 [ADR-0008](./docs/adr/0008-overlay-update-check-and-external-browser.md)）。
+
+**突变一键解锁并满阶（房主权威）：** 在第一页「6. 突变一键解锁并满阶」中，房主可分别点击「解锁我的突变并满阶」或「解锁全队突变并满阶」。写入后由游戏原生同步给当前在线客机并随存档永久保存（客机不装 Mod 或跨平台联机同样生效），保留当前已装备突变、套装与槽位且不影响 Steam 成就；后续新进房间的队友只需房主再点一次全队按钮即可补齐。详见 [ADR-0007](./docs/adr/0007-host-authority-mutation-unlock.md)。
 
 ---
 
@@ -392,13 +418,14 @@ lua.exe .\lua\tests\lua_regression_test.lua
 | **无材料秒建建筑 & 一键建完蓝图** | **全队完全共享** | 仅房主可开启与执行（客机端灰显提示），队友放置工作台等任意建筑蓝图也会立刻免材料建成 |
 | **死亡背包保留 / 免除死亡耐久惩罚** | **全队完全共享** | 仅房主可开关（客机端灰显提示），房主开启后全队死亡均保留全部背包物品，不影响 Steam 成就 |
 | **一键找回掉落背包（我的 / 全队）** | **房主可帮全队找回** | 仅房主可操作（客机端灰显提示）；房主点击「找回全队背包」后，在线队友的背包会直接瞬移到各自脚边 |
+| **突变一键解锁并满阶（我的 / 全队）** | **全队完全共享** | 仅房主可操作（客机端灰显提示）；房主点击「解锁全队突变并满阶」后，所有在线队友（含未装 Mod 与跨平台队友）立即同步并随存档保存 |
 | **M 地图快捷路标 & 原版扫描热区** | **全队完全共享** | 调用游戏原版联机同步接口，队友地图直接可见 |
 | **工作台 / 背包免费制作** | **仅房主可直接免费点制作** | 为保留 Steam 成就，未装 Mod 的队友界面“制作”按钮在缺材料时仍会灰显；房主可免费做好放箱子给队友，或让队友也解压同款压缩包并勾选该项 |
 | **物品堆叠上限倍率** | **建议队友一起安装** | 主机与箱子按大堆叠生效，但未装 Mod 的队友手动拖拽拆分时，本地 UI 仍按原版上限截断；队友解压压缩包并设成相同倍率即可完美同步 |
 | **M 地图乳牙与独立追踪标点 / 菜单** | **各自独立追踪（乳牙共享）** | 队友解压压缩包即可各自独立勾选并仅在本机 M 地图显示追踪标点（客机自动追踪全图植被及周边已同步的采集点/生物/宝箱，主客机互不共享）；乳牙/高级乳牙/SCA.B 由游戏原生全队共享同步 |
 
 > [!TIP]
-> **联机小贴士**：只需把下载的 `GroundedQoL_v1.1.2.zip` 直接发给队友，让队友解压到自己的 `Maine\Binaries\Win64\` 目录下，双方即可享受到完全一致的大堆叠、免费制作与全图实时追踪体验。
+> **联机小贴士**：只需把下载的 `GroundedQoL_v1.2.0.zip` 直接发给队友，让队友解压到自己的 `Maine\Binaries\Win64\` 目录下，双方即可享受到完全一致的大堆叠、免费制作与全图实时追踪体验。
 
 ---
 
@@ -419,7 +446,7 @@ lua.exe .\lua\tests\lua_regression_test.lua
 插件默认在窗口/无边框全屏模式下自动唤醒并定位系统原生输入法候选窗，在独占全屏下自动切换为内置自绘候选条；若因第三方输入法皮肤或 Steam 覆盖层遮挡了系统候选窗，可在菜单「**快捷键与联机说明**」页将「输入法候选框模式」切换为 **「强制使用内置自绘候选条」**。
 
 **Q5：怎么彻底卸载？会影响我原来的存档吗？**  
-不会改动或损坏存档格式。想恢复纯净原版，只需关闭游戏后删除 `Maine\Binaries\Win64\` 目录下的 **`dwmapi.dll`** 和 **`ue4ss`** 文件夹即可 100% 干净还原。
+退出游戏后，删除 `Maine\Binaries\Win64\` 下的 **`dwmapi.dll`** 和 **`ue4ss`** 文件夹即可卸载。已经保存的突变进度不会因卸载而撤销。
 
 ---
 
@@ -427,7 +454,21 @@ lua.exe .\lua\tests\lua_regression_test.lua
 
 ### 更新日志
 
-#### `v1.1.2`（伤害倍率复利根治、热重载基准保护与房主权威收口 / 最新）
+#### `v1.2.0`（突变一键满阶与内置自动更新检查 / 最新）
+- **新增突变一键解锁并满阶（房主权威，[ADR-0007](./docs/adr/0007-host-authority-mutation-unlock.md)）**：
+  - 菜单第一页新增「6. 突变一键解锁并满阶」区块，房主可一键点击「解锁我的突变并满阶」或「解锁全队突变并满阶」；
+  - 遍历原版 `PerksTable` 调用 `UPerkComponent::UnlockPerkTier(rowHandle, maxTier)`，由引擎原生同步给当前在线客机（含未装 Mod 或跨平台队友）并随存档永久保存，完整保留已装备突变、套装、槽位与 Steam 成就。
+- **新增「关于」页签、外链直达浏览器与后台静默自动检查更新（[ADR-0008](./docs/adr/0008-overlay-update-check-and-external-browser.md)）**：
+  - 菜单新增「关于」页签，展示当前版本号、作者署名（`XinLinYu`）、MIT 开源协议及 GitHub 仓库/Releases/Issues 可点击外链（安全唤起系统默认浏览器并支持复制链接）；
+  - 基于 WinHTTP 后台非阻塞查询最新 GitHub 正式版，支持 6 小时本地冷却、开关控制、手动立即检查、精简更新摘要预览与按版本忽略。
+- **版本号单一事实来源 `VERSION` 与回归测试扩容**：
+  - 统一根目录 `VERSION` 供 CMake、Lua 与 `deploy.ps1` 共享读取；
+  - Lua 自动化回归测试扩容至 **43 项用例（`L1 ~ L42` 含 `L5a`）**，并扩展 DX12/DX11 C++ 悬浮层测试覆盖突变按钮与自动检查更新链路。
+
+<details>
+<summary><strong>历史版本更新日志（<code>v1.1.2</code>、<code>v1.1.1</code> &amp; <code>v1.1.0</code>）</strong></summary>
+
+#### `v1.1.2`（伤害倍率复利根治、热重载基准保护与房主权威收口）
 - **彻底根治跨读档伤害倍率复利暴增与开关还原失效（[ADR-0001](./docs/adr/0001-in-place-gamemode-settings.md)）**：
   - 查明《Grounded》内建难度（简易 / 中等 / 哇哦）的 `SurvivalModeManagerComponent.GameModeSettings` 指向跨存档常驻内存的蓝图 **CDO**（如 `Default__BP_NormalModeSettings_C`），将 `USurvivalGameModeSettings` 全部 **7 个受管字段**统一改为「常驻蓝图 CDO 原版基准进程内永不清空 + 非 CDO 临时实例按完整对象名独立管理」，并在退回主菜单、暂停菜单在线切难度或关闭开关时主动无损还原旧 CDO，彻底杜绝跨存档串味与复利。
 - **进程会话级基准快照防 UE4SS 热重载二次叠乘**：
@@ -436,9 +477,6 @@ lua.exe .\lua\tests\lua_regression_test.lua
   - 联机客机端跳过覆写本地伤害倍率、无材料秒建与死亡保护 CDO，菜单同步置灰客机受限控件并给出统一房主权威提示；
   - 房主端实时状态行清晰展示 `玩家 原版 X.XXx -> 实时 Y.YYx | 怪物 原版 X.XXx -> 实时 Y.YYx`；修复玩家伤害 `1.25x` 快捷按钮显示格式，并为怪物伤害补充 `0.5x / 0.75x / 1x / 1.5x / 2x` 快捷档位。
 - **领域文档与全量回归测试扩容至 38 项 Lua 用例（`L1 ~ L37` 含 `L5a`）**，同步更新 [GLOSSARY.md](./GLOSSARY.md) 与 [ADR-0001](./docs/adr/0001-in-place-gamemode-settings.md)，并在 DX12 C++ 测试中校验 `session.json` 与过期快照清理。
-
-<details>
-<summary><strong>历史版本更新日志（<code>v1.1.1</code> &amp; <code>v1.1.0</code>）</strong></summary>
 
 #### `v1.1.1`（稳定性与底层修复）
 - **根治长时间游玩/高频交互下的随机闪退（[ADR-0006](./docs/adr/0006-gamethread-only-lua-scheduler.md)）**：彻底移除后台异步线程 `LoopAsync` + 周期跨线程 `ExecuteInGameThread`，杜绝 UE4SS 4.x `m_hook_lua` 跨线程踩栈（`0xC0000005` / `0xC0000374`），全面迁移至 `LoopInGameThreadWithDelay` 纯游戏主线程调度。
@@ -462,16 +500,18 @@ lua.exe .\lua\tests\lua_regression_test.lua
 #### 目录结构
 ```text
 .
+├── VERSION                     # 插件版本号单一事实来源（CMake / Lua / deploy.ps1 统一读取）
 ├── GLOSSARY.md                 # 领域术语表（统一难度原版基准、战斗伤害倍率、死亡保护、掉落背包、房主权威、采集入包倍率与独立追踪定义）
 ├── docs/
-│   ├── adr/                    # 架构决策记录（ADR-0001~0006）
+│   ├── adr/                    # 架构决策记录（ADR-0001~0008）
 │   └── images/                 # 最新版本 v1.1.2 各功能界面截图
 ├── lua/
 │   ├── GroundedQoL/Scripts/
 │   │   ├── main.lua            # UE4SS Lua 逻辑层（纯 GameThread 调度、CDO 基准防污染与会话快照、入包倍率、搬运瞬时缩放、死亡保护与客机多源地图扫描）
+│   │   ├── mutations.lua       # 突变一键解锁并满阶（纯 Lua 房主权威实现，见 ADR-0007）
 │   │   └── json.lua            # 轻量级 JSON 编解码库
 │   └── tests/
-│       └── lua_regression_test.lua  # Lua 逻辑层全场景离线自动化回归测试套件（38 项用例 L1~L37 含 L5a）
+│       └── lua_regression_test.lua  # Lua 逻辑层全场景离线自动化回归测试套件（43 项用例 L1~L42 含 L5a）
 ├── overlay/
 │   ├── CMakeLists.txt          # CMake 构建配置（静态链接 MSVC 运行时 /MT）
 │   ├── src/                    # C++ DX12/DX11 双后端 Dear ImGui 悬浮菜单与 M 地图投影渲染

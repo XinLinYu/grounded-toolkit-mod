@@ -13,6 +13,7 @@
 #include "overlay_ui.h"
 #include "dx11_hook.h"
 #include "ipc.h"
+#include "update_checker.h"
 
 #include <imgui.h>
 #include <algorithm>
@@ -823,6 +824,121 @@ static std::atomic<float> g_lastMenuWinX{0.0f};
 static std::atomic<float> g_lastMenuWinY{0.0f};
 static std::atomic<float> g_lastMenuWinW{0.0f};
 static std::atomic<float> g_lastMenuWinH{0.0f};
+static std::atomic<bool> g_selectAboutTabNextFrame{false};
+
+/// 绘制带下划线的可点击外链文本，点击后通过后台安全白名单通道拉起系统外部默认浏览器。
+void RenderClickableUrl(const char* displayText, std::string_view targetUrl) {
+    ImGui::PushID(displayText);
+    const ImVec2 pos = ImGui::GetCursorScreenPos();
+    const ImVec2 textSize = ImGui::CalcTextSize(displayText);
+    ImGui::InvisibleButton("##url_link", textSize);
+    const bool hovered = ImGui::IsItemHovered();
+    const bool clicked = ImGui::IsItemClicked(ImGuiMouseButton_Left);
+
+    const ImU32 color = hovered ? IM_COL32(130, 224, 255, 255) : IM_COL32(78, 192, 245, 255);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddText(pos, color, displayText);
+    dl->AddLine(
+        ImVec2(pos.x, pos.y + textSize.y + 1.0f),
+        ImVec2(pos.x + textSize.x, pos.y + textSize.y + 1.0f),
+        color,
+        hovered ? 1.5f : 1.0f);
+
+    if (hovered) {
+        ImGui::SetTooltip("点击使用系统默认浏览器打开");
+    }
+    if (clicked) {
+        UpdateChecker::Instance().OpenExternalUrlAsync(targetUrl);
+    }
+    ImGui::PopID();
+}
+
+/// 渲染“关于”标签页中的版本检查结果、下载跳转、忽略控制与更新摘要预览区。
+void RenderUpdateStatusBlock(
+    const UpdateSnapshot& snap,
+    bool hasPendingUpdate,
+    ModConfig& cfg,
+    bool& cfgDirty,
+    float uiScale) {
+    if (snap.status == UpdateCheckStatus::Checking) {
+        ImGui::TextColored(ImVec4(0.65f, 0.86f, 1.0f, 1.0f), "正在连接 GitHub 检查最新正式版...");
+        return;
+    }
+    if (snap.status == UpdateCheckStatus::Idle) {
+        ImGui::TextDisabled("尚未执行版本检查，点击“立即检查更新”可查询最新正式版。");
+        return;
+    }
+    if (snap.status == UpdateCheckStatus::UpToDate) {
+        ImGui::TextColored(
+            ImVec4(0.45f, 0.95f, 0.62f, 1.0f),
+            "当前已是最新正式版（v%s）。",
+            snap.currentVersion.c_str());
+        return;
+    }
+    if (snap.status == UpdateCheckStatus::Error) {
+        if (snap.lastCheckWasManual) {
+            ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.35f, 1.0f), "检查失败：%s", snap.errorMessage.c_str());
+            return;
+        }
+        ImGui::TextDisabled("上次自动检查未成功：%s（可点击上方按钮重试）", snap.errorMessage.c_str());
+        return;
+    }
+
+    const bool isIgnored = !hasPendingUpdate;
+    const std::string_view releaseUrl = snap.releaseUrl.empty()
+                                            ? std::string_view(kLatestReleaseUrl)
+                                            : std::string_view(snap.releaseUrl);
+    if (isIgnored) {
+        ImGui::TextDisabled("发现新版本 v%s（已忽略提醒）", snap.latestVersion.c_str());
+    }
+    if (!isIgnored) {
+        if (!snap.publishedAt.empty()) {
+            ImGui::TextColored(
+                ImVec4(1.0f, 0.84f, 0.35f, 1.0f),
+                "发现新版本 v%s（发布日期：%s）",
+                snap.latestVersion.c_str(),
+                snap.publishedAt.c_str());
+        }
+        if (snap.publishedAt.empty()) {
+            ImGui::TextColored(
+                ImVec4(1.0f, 0.84f, 0.35f, 1.0f),
+                "发现新版本 v%s",
+                snap.latestVersion.c_str());
+        }
+    }
+
+    if (ImGui::Button("前往 GitHub 下载新版##about_dl_upd")) {
+        UpdateChecker::Instance().OpenExternalUrlAsync(releaseUrl);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("复制发布页链接##about_copy_upd")) {
+        UpdateChecker::Instance().CopyUrlToClipboard(releaseUrl);
+    }
+    ImGui::SameLine();
+    if (isIgnored) {
+        if (ImGui::Button("恢复提醒##about_unign_upd")) {
+            cfg.ignoredUpdateVersion.clear();
+            cfgDirty = true;
+        }
+    }
+    if (!isIgnored) {
+        if (ImGui::Button("忽略此版本##about_ign_upd")) {
+            cfg.ignoredUpdateVersion = snap.latestVersion;
+            cfgDirty = true;
+        }
+    }
+
+    if (snap.usedRedirectFallback) {
+        ImGui::TextDisabled("已通过备用通道检测到最新版本号，完整更新日志请前往 GitHub 查看。");
+    }
+    if (!snap.releaseNotes.empty()) {
+        ImGui::Spacing();
+        ImGui::TextDisabled("更新摘要：");
+        ImGui::BeginChild("ReleaseNotesPreview", ImVec2(0, 165.0f * uiScale), true);
+        ImGui::TextWrapped("%s", snap.releaseNotes.c_str());
+        ImGui::EndChild();
+    }
+}
 
 void RenderModMenuWindow(const ModConfig& immutableCfg, ModConfig& cfg, bool& cfgDirty, bool& menuOpen, float uiScale) {
     const auto statusPtr = IpcBridge::Instance().GetStatusSnapshot();
@@ -887,6 +1003,31 @@ void RenderModMenuWindow(const ModConfig& immutableCfg, ModConfig& cfg, bool& cf
     }
     if (!status.lastMessage.empty()) {
         ImGui::TextColored(ImVec4(0.65f, 0.86f, 1.0f, 1.0f), "提示: %s", status.lastMessage.c_str());
+    }
+    const auto updateSnap = UpdateChecker::Instance().GetSnapshot();
+    const bool hasPendingUpdate = ShouldShowUpdateBadge(*updateSnap, immutableCfg.ignoredUpdateVersion);
+    if (hasPendingUpdate) {
+        ImGui::TextColored(
+            ImVec4(1.0f, 0.84f, 0.35f, 1.0f),
+            "发现新版本 v%s（当前 v%s）",
+            updateSnap->latestVersion.c_str(),
+            updateSnap->currentVersion.c_str());
+        ImGui::SameLine();
+        if (ImGui::SmallButton("查看更新##top_view_upd")) {
+            g_selectAboutTabNextFrame.store(true, std::memory_order_relaxed);
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("前往下载##top_dl_upd")) {
+            const std::string_view targetUrl = updateSnap->releaseUrl.empty()
+                                                   ? std::string_view(kLatestReleaseUrl)
+                                                   : std::string_view(updateSnap->releaseUrl);
+            UpdateChecker::Instance().OpenExternalUrlAsync(targetUrl);
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("忽略此版本##top_ign_upd")) {
+            cfg.ignoredUpdateVersion = updateSnap->latestVersion;
+            cfgDirty = true;
+        }
     }
     ImGui::Separator();
 
@@ -1089,6 +1230,33 @@ void RenderModMenuWindow(const ModConfig& immutableCfg, ModConfig& cfg, bool& cf
                     "说明：仅瞬移玩家死亡掉落的非空背包（排除建筑战利品袋），自动唤醒远距背包并在前方扇形错开摆放。");
             }
 
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+
+            // 6. 突变一键解锁并满阶（房主权威，见 ADR-0007）
+            ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.78f, 1.0f), "6. 突变一键解锁并满阶（房主操作，随存档保存，不影响成就）");
+            ImGui::BeginDisabled(!status.inWorld || isClientBlocked);
+            if (ImGui::Button("解锁我的突变并满阶")) {
+                IpcBridge::Instance().PushAction("unlock_my_perks_max");
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("解锁全队突变并满阶")) {
+                IpcBridge::Instance().PushAction("unlock_all_perks_max");
+            }
+            ImGui::EndDisabled();
+            if (isClientBlocked) {
+                ImGui::TextColored(
+                    ImVec4(1.0f, 0.72f, 0.32f, 1.0f),
+                    "当前为联机客机，仅房主可操作：由房主点击“解锁全队突变并满阶”即可同步生效并随存档保存。");
+            } else if (!status.inWorld) {
+                ImGui::TextDisabled(
+                    "说明：进入生存存档后可用；不改已装备突变、套装与槽位，100% 保留 Steam 成就。");
+            } else {
+                ImGui::TextDisabled(
+                    "说明：将目标玩家全部突变补至原版最高阶，保留当前装备/套装/槽位并随存档保存；新队友进房后房主再点一次全队按钮即可补齐。");
+            }
+
             ImGui::EndChild();
             ImGui::EndTabItem();
         }
@@ -1277,8 +1445,95 @@ void RenderModMenuWindow(const ModConfig& immutableCfg, ModConfig& cfg, bool& cf
             ImGui::BulletText("M 地图自由勾选追踪：主机与客机各自独立保存、互不共享（客机可独立追踪全图植被与周边同步范围内的采集点/生物/宝箱）；乳牙与高级乳牙全队共享同步。");
             ImGui::BulletText("列表右侧的 [原版热区(全队)] 与悬停按 G/Ctrl+左键 放置的原版路标调用游戏原版联机机制，会对全队生效。");
             ImGui::BulletText("死亡背包保留、免除死亡耐久惩罚与一键找回背包：仅限房主操作，开启死亡保留后全队共享；房主点击“找回全队背包”可将在线队友的掉落背包送至各自脚边（离线玩家背包送至房主脚边）。");
+            ImGui::BulletText("突变一键解锁并满阶：仅限房主操作，支持“解锁我的突变”与“解锁全队突变”两种范围；房主点击全队按钮后由游戏原生同步给所有在线队友（含未装 Mod 或跨平台队友）并随存档保存。");
             ImGui::BulletText("物品堆叠上限倍率：房主可直接享受大堆叠；队友安装绿色分享包后可同步享受大堆叠、免费制作与客机独立 M 地图追踪。");
             ImGui::BulletText("本插件不会将存档切换为“自定义模式”，不影响 Steam 成就解锁。");
+            ImGui::EndTabItem();
+        }
+
+        // ============================================================
+        // Tab 4: 关于（署名、GitHub 外链与自动检查更新）
+        // ============================================================
+        const char* aboutTabLabel = hasPendingUpdate ? "关于 [有更新]###AboutTab" : "关于###AboutTab";
+        const ImGuiTabItemFlags aboutTabFlags =
+            g_selectAboutTabNextFrame.exchange(false, std::memory_order_relaxed)
+                ? ImGuiTabItemFlags_SetSelected
+                : ImGuiTabItemFlags_None;
+        if (ImGui::BeginTabItem(aboutTabLabel, nullptr, aboutTabFlags)) {
+            ImGui::BeginChild("AboutScroll", ImVec2(0, 0), false);
+            ImGui::Spacing();
+
+            ImGui::TextColored(ImVec4(0.45f, 0.88f, 1.0f, 1.0f), "GroundedQoL — 《禁闭求生 (Grounded)》体验增强工具箱");
+            ImGui::Spacing();
+            ImGui::Text("当前版本：v%s", updateSnap->currentVersion.c_str());
+            ImGui::Text("作者署名：%s", kProjectAuthor);
+            ImGui::Text("开源协议：%s License", kProjectLicense);
+
+            ImGui::Text("GitHub 项目：");
+            ImGui::SameLine();
+            RenderClickableUrl(kRepoUrl, kRepoUrl);
+
+            ImGui::Spacing();
+            if (ImGui::Button("打开 GitHub 主页##about_repo")) {
+                UpdateChecker::Instance().OpenExternalUrlAsync(kRepoUrl);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Releases 下载页##about_rel")) {
+                UpdateChecker::Instance().OpenExternalUrlAsync(kReleasesUrl);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("问题反馈 (Issues)##about_issues")) {
+                UpdateChecker::Instance().OpenExternalUrlAsync(kIssuesUrl);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("复制仓库链接##about_copy_repo")) {
+                UpdateChecker::Instance().CopyUrlToClipboard(kRepoUrl);
+            }
+
+            const unsigned long long nowTick = GetTickCount64();
+            if (!updateSnap->actionFeedback.empty() &&
+                nowTick >= updateSnap->actionFeedbackTick &&
+                (nowTick - updateSnap->actionFeedbackTick) < 6000) {
+                ImGui::Spacing();
+                ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.62f, 1.0f), "%s", updateSnap->actionFeedback.c_str());
+            }
+
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+
+            ImGui::TextColored(ImVec4(0.55f, 0.96f, 0.55f, 1.0f), "版本更新检查");
+            if (ImGui::Checkbox("启动时自动检查更新（每 6 小时最多自动检查一次）##autoupdate", &cfg.autoCheckUpdate)) {
+                cfgDirty = true;
+                if (cfg.autoCheckUpdate) {
+                    UpdateChecker::Instance().NotifyAutoCheckEnabled();
+                }
+            }
+
+            const bool isChecking = (updateSnap->status == UpdateCheckStatus::Checking);
+            ImGui::BeginDisabled(isChecking);
+            if (ImGui::Button(isChecking ? "正在检查更新...##manual_check" : "立即检查更新##manual_check")) {
+                UpdateChecker::Instance().TriggerCheck(true);
+            }
+            ImGui::EndDisabled();
+
+            if (updateSnap->lastCheckEpoch > 0) {
+                const std::string timeStr = FormatLocalTimestamp(updateSnap->lastCheckEpoch);
+                if (!timeStr.empty()) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled(
+                        updateSnap->fromCache ? "上次检查：%s（本地缓存）" : "上次检查：%s",
+                        timeStr.c_str());
+                }
+            }
+
+            ImGui::Spacing();
+            RenderUpdateStatusBlock(*updateSnap, hasPendingUpdate, cfg, cfgDirty, uiScale);
+
+            ImGui::Spacing();
+            ImGui::TextDisabled("更新方式：下载新版绿色压缩包后，请先退出游戏再解压覆盖至 Maine\\Binaries\\Win64\\ 目录（用户配置自动保留）。");
+
+            ImGui::EndChild();
             ImGui::EndTabItem();
         }
 
@@ -1398,6 +1653,10 @@ void GetLastMenuWindowRect(float* outX, float* outY, float* outW, float* outH) {
     if (outY) *outY = g_lastMenuWinY.load(std::memory_order_relaxed);
     if (outW) *outW = g_lastMenuWinW.load(std::memory_order_relaxed);
     if (outH) *outH = g_lastMenuWinH.load(std::memory_order_relaxed);
+}
+
+void RequestSelectAboutTabForTest() {
+    g_selectAboutTabNextFrame.store(true, std::memory_order_relaxed);
 }
 
 } // namespace gqol

@@ -16,6 +16,7 @@
 
 local UEHelpers = require("UEHelpers")
 local json = require("json")
+local Mutations = require("mutations")
 
 -- ============================================================
 -- 1. 路径初始化与原生 DX12/DX11 悬浮菜单 DLL 加载
@@ -100,6 +101,22 @@ local function writeAtomicText(path, content)
     return true
 end
 
+--- 从同级或仓库根目录 VERSION 读取唯一版本号，文件不存在时回退至默认版本。
+local function readModVersion()
+    for _, p in ipairs({ MOD_DIR .. "\\VERSION", MOD_DIR .. "\\..\\..\\VERSION" }) do
+        local raw = readAllText(p)
+        if raw then
+            local trimmed = raw:match("^%s*(.-)%s*$")
+            if trimmed and trimmed ~= "" then
+                return trimmed
+            end
+        end
+    end
+    return "1.1.2"
+end
+
+local MOD_VERSION = readModVersion()
+
 --- 与 data/config.json 双向同步的运行时配置表（所有新开关默认偏向保守/不破坏原版规则）。
 local cfg = {
     stackEnabled = true,
@@ -125,6 +142,8 @@ local cfg = {
     showMapLegend = true,
     mapIconScale = 1.0,
     imeCandidateMode = 0,
+    autoCheckUpdate = true,
+    ignoredUpdateVersion = "",
     trackedIds = {},
 }
 
@@ -4898,6 +4917,32 @@ local function buildAllUnderConstructionBlueprints()
     logInfo(lastStatusMessage)
 end
 
+--- 房主一键解锁并满阶突变（纯 Lua 房主权威版，见 ADR-0007）。
+-- @param unlockAllParty false=仅房主本人；true=房主及当前在线全队
+local function unlockMutationsMax(unlockAllParty)
+    local okCall, okUnlock, msg, stats = xpcall(
+        function()
+            return Mutations.unlock(UEHelpers.GetGameViewportClient(), getSurvivalStatics(), unlockAllParty == true)
+        end,
+        function(err)
+            if debug and type(debug.traceback) == "function" then
+                return debug.traceback(tostring(err), 2)
+            end
+            return tostring(err)
+        end
+    )
+    if not okCall then
+        lastStatusMessage = "突变升阶执行异常已中止，请查看 UE4SS.log。"
+        logInfo("突变操作异常中止: " .. tostring(okUnlock))
+        return
+    end
+    lastStatusMessage = tostring(msg or "突变操作未返回结果。")
+    logInfo(lastStatusMessage)
+    if (not okUnlock) and stats and type(stats.failedDetails) == "table" and #stats.failedDetails > 0 then
+        logInfo("突变升阶异常详情: " .. table.concat(stats.failedDetails, " | "))
+    end
+end
+
 --- 执行单条来自 C++ 悬浮菜单的一次性操作指令。
 local function executeSingleAction(act)
     local t = act.type
@@ -4949,6 +4994,10 @@ local function executeSingleAction(act)
         recoverDroppedBackpacks(false)
     elseif t == "recover_all_backpacks" then
         recoverDroppedBackpacks(true)
+    elseif t == "unlock_my_perks_max" then
+        unlockMutationsMax(false)
+    elseif t == "unlock_all_perks_max" then
+        unlockMutationsMax(true)
     elseif t == "refresh_catalog_soft" then
         -- 打开 Mod 菜单自动按需静默刷新（距上次扫描 >= 5 秒才执行，不覆盖状态栏提示，见 ADR-0004）
         local now = os.clock()
@@ -5286,7 +5335,7 @@ local function bootstrapOnGameThread()
 
     if type(LoopInGameThreadWithDelay) == "function" then
         mainSchedulerHandle = LoopInGameThreadWithDelay(100, onScheduledGameThreadCheck)
-        logInfo("GroundedQoL v1.1.2 初始化完成（纯 GameThread 单线程调度零闪退 + 游戏模式 CDO 基准零复利 + 采集入包倍率零模板污染 + 客机独立地图追踪 + 菜单期光标零闪烁）！按 Insert 或 F8 打开中文菜单。")
+        logInfo("GroundedQoL v" .. MOD_VERSION .. " 初始化完成（纯 GameThread 单线程调度零闪退 + 游戏模式 CDO 基准零复利 + 采集入包倍率零模板污染 + 客机独立地图追踪 + 菜单期光标零闪烁）！按 Insert 或 F8 打开中文菜单。")
     else
         logInfo("警告：当前 UE4SS 版本缺少 LoopInGameThreadWithDelay，请升级至 RE-UE4SS v3.0.1+ / v4.x！")
     end

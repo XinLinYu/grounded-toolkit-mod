@@ -84,6 +84,8 @@ json SerializeConfigJson(const ModConfig& cfg) {
         {"showMapLegend", cfg.showMapLegend},
         {"mapIconScale", cfg.mapIconScale},
         {"imeCandidateMode", std::clamp(cfg.imeCandidateMode, 0, 2)},
+        {"autoCheckUpdate", cfg.autoCheckUpdate},
+        {"ignoredUpdateVersion", cfg.ignoredUpdateVersion},
         {"trackedIds", cfg.trackedIds},
     };
 }
@@ -262,6 +264,10 @@ bool IpcBridge::LoadConfigLocked() {
         cfg->showMapLegend = j.value("showMapLegend", cfg->showMapLegend);
         cfg->mapIconScale = j.value("mapIconScale", cfg->mapIconScale);
         cfg->imeCandidateMode = std::clamp(j.value("imeCandidateMode", cfg->imeCandidateMode), 0, 2);
+        cfg->autoCheckUpdate = j.value("autoCheckUpdate", cfg->autoCheckUpdate);
+        if (j.contains("ignoredUpdateVersion") && j["ignoredUpdateVersion"].is_string()) {
+            cfg->ignoredUpdateVersion = j["ignoredUpdateVersion"].get<std::string>();
+        }
         bool sanitizedTrackedIds = false;
         if (j.contains("trackedIds") && j["trackedIds"].is_array()) {
             auto rawIds = j["trackedIds"].get<std::vector<std::string>>();

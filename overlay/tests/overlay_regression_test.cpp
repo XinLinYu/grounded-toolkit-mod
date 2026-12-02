@@ -44,6 +44,8 @@ using SetWantTextFn = void(__cdecl*)(int, float, float);
 using InjectImeCandFn = void(__cdecl*)(const char*, const char* const*, int);
 using GetClickedCandFn = int(__cdecl*)();
 using PushActionTestFn = void(__cdecl*)(const char*, const char*);
+using UpdateSelfCheckFn = int(__cdecl*)(const wchar_t*);
+using ReloadUpdateStateFn = void(__cdecl*)(const wchar_t*, const char*, long long);
 
 static int g_origSetCursorCalls = 0;
 static int g_origMouseDownCalls = 0;
@@ -265,6 +267,7 @@ static int RunDx12Test(const std::wstring& dllPath) {
     DeleteFileW((dataDir + L"\\status.json").c_str());
     DeleteFileW((dataDir + L"\\map_live.json").c_str());
     DeleteFileW((dataDir + L"\\session.json").c_str());
+    DeleteFileW((dataDir + L"\\update_state.json").c_str());
     // 预先写入一份模拟上一游戏进程遗留的过期基准快照，验证新进程启动时 DLL 必然自动清理
     CreateDirectoryW(dataDir.c_str(), nullptr);
     {
@@ -283,7 +286,11 @@ static int RunDx12Test(const std::wstring& dllPath) {
     auto setWantText = reinterpret_cast<SetWantTextFn>(GetProcAddress(mod, "GroundedQoL_TestSetWantTextInput"));
     auto injectIme = reinterpret_cast<InjectImeCandFn>(GetProcAddress(mod, "GroundedQoL_TestInjectImeCandidates"));
     auto getClickedCand = reinterpret_cast<GetClickedCandFn>(GetProcAddress(mod, "GroundedQoL_TestGetLastClickedCandidate"));
-    if (!queryState || !queryMetrics || !expireBanner || !setWantText || !injectIme || !getClickedCand) {
+    auto runUpdateSelfCheck = reinterpret_cast<UpdateSelfCheckFn>(GetProcAddress(mod, "GroundedQoL_TestRunUpdateSelfCheck"));
+    auto selectAboutTab = reinterpret_cast<VoidTestFn>(GetProcAddress(mod, "GroundedQoL_TestSelectAboutTab"));
+    auto reloadUpdateState = reinterpret_cast<ReloadUpdateStateFn>(GetProcAddress(mod, "GroundedQoL_TestReloadUpdateState"));
+    if (!queryState || !queryMetrics || !expireBanner || !setWantText || !injectIme || !getClickedCand ||
+        !runUpdateSelfCheck || !selectAboutTab || !reloadUpdateState) {
         std::printf("[FAIL] Missing test exports in DLL\n");
         return 2;
     }
@@ -294,16 +301,26 @@ static int RunDx12Test(const std::wstring& dllPath) {
 
     Sleep(800);
 
-    // 1. 断言默认配置包含死亡保护与 imeCandidateMode=0
+    // 1. 断言默认配置包含死亡保护、imeCandidateMode=0 与自动检查更新默认字段
     {
         std::string cfgText = ReadTextFile(dataDir + L"\\config.json");
         if (cfgText.find("\"keepInventoryOnDeath\": false") == std::string::npos ||
             cfgText.find("\"noDeathDurabilityPenalty\": false") == std::string::npos ||
-            cfgText.find("\"imeCandidateMode\": 0") == std::string::npos) {
+            cfgText.find("\"imeCandidateMode\": 0") == std::string::npos ||
+            cfgText.find("\"autoCheckUpdate\": true") == std::string::npos ||
+            cfgText.find("\"ignoredUpdateVersion\": \"\"") == std::string::npos) {
             std::printf("[FAIL] Default config.json missing expected fields!\nContent:\n%s\n", cfgText.c_str());
             return 20;
         }
-        std::printf("[TEST-DX12] Verified default config fields (death protection + imeCandidateMode=0)\n");
+        std::printf("[TEST-DX12] Verified default config fields (death protection + imeCandidateMode=0 + autoCheckUpdate=true)\n");
+
+        // 1a. 离线直接验证生产级语义化版本比对、仓库 URL 白名单、API/302 解析、摘要清洗与 update_state.json 冷却缓存逻辑
+        const int updRc = runUpdateSelfCheck(dataDir.c_str());
+        if (updRc != 0) {
+            std::printf("[FAIL] Update checker self-check failed at step %d!\n", updRc);
+            return 71;
+        }
+        std::printf("[TEST-DX12] Verified update checker SemVer / URL allowlist / API & 302 parse / cooldown cache!\n");
 
         // 1b. 断言新进程启动自动生成 session.json（含当前 PID）并清理过期 runtime_baselines.json
         std::string sessText = ReadTextFile(dataDir + L"\\session.json");
@@ -786,6 +803,28 @@ static int RunDx12Test(const std::wstring& dllPath) {
                     rebindCnt, mx, my, mw, mh, cw, ch);
     }
 
+    // 7b. 在真实 DX12 菜单中切至第 4 个标签页“关于”并注入缓存新版状态，验证顶部更新提示条、署名外链与更新摘要滚动区稳定渲染
+    {
+        const std::wstring updStatePath = dataDir + L"\\update_state.json";
+        {
+            std::ofstream ofs(updStatePath, std::ios::binary | std::ios::trunc);
+            ofs << R"({
+                "lastCheckEpoch": 1764650000,
+                "latestVersion": "9.9.9",
+                "releaseUrl": "https://github.com/XinLinYu/grounded-toolkit-mod/releases/tag/v9.9.9",
+                "publishedAt": "2026-12-02",
+                "releaseNotes": "新增关于标签页与自动检查更新机制",
+                "usedRedirectFallback": false
+            })";
+        }
+        reloadUpdateState(dataDir.c_str(), "1.1.2", 1764653600);
+        selectAboutTab();
+        if (!pumpAndPresent(4)) return 72;
+        DeleteFileW(updStatePath.c_str());
+        reloadUpdateState(dataDir.c_str(), "1.1.2", 1764653600);
+        std::printf("[TEST-DX12] Verified About tab & cached update banner rendering in live DX12 frames!\n");
+    }
+
     // 8. 按 F8 关闭菜单 -> 验证立即向 UE4 归还隐藏光标与 ClipCursor，并复测二次打开无闪烁
     Sleep(220);
     int prevSetCurBeforeClose = g_origSetCursorCalls;
@@ -825,6 +864,7 @@ static int RunDx12Test(const std::wstring& dllPath) {
     DeleteFileW((dataDir + L"\\config.json").c_str());
     DeleteFileW((dataDir + L"\\actions.json").c_str());
     DeleteFileW((dataDir + L"\\catalog.json").c_str());
+    DeleteFileW((dataDir + L"\\update_state.json").c_str());
 
     // 正常释放并走自然进程退出（不再用 TerminateProcess 绕过 DLL_PROCESS_DETACH），实测退出阶段 0 闪退！
     if (tsfMgr) {
@@ -1058,6 +1098,89 @@ static int RunDx11Test(const std::wstring& dllPath) {
     std::printf("[TEST-DX11] After F8 state=0x%X (expect bit2=MenuOpen)\n", st2);
     if ((st2 & 4) == 0) return 26;
 
+    // DX11 固定 1280x720 菜单：滚动至首页底部第 6 项「突变一键解锁并满阶」，
+    // 验证房主双按钮（unlock_my_perks_max / unlock_all_perks_max）正常写盘，客机与主菜单严格禁用。
+    SendMessageW(hwnd, WM_SETFOCUS, 0, 0);
+    {
+        const auto actionsPath = dataDir + L"\\actions.json";
+        const auto frames = [&] {
+            for (int i = 0; i < 3; ++i) { swap->Present(0, 0); Sleep(16); }
+        };
+        const auto setStatus = [&](bool inWorld, bool isHost) {
+            std::ofstream st(dataDir + L"\\status.json", std::ios::binary | std::ios::trunc);
+            st << "{\"inWorld\":" << (inWorld ? "true" : "false")
+               << ",\"isHost\":" << (isHost ? "true" : "false") << "}";
+            st.close();
+            Sleep(450);
+            PumpMessages();
+            frames();
+        };
+        const auto scrollCoreBottom = [&] {
+            const LPARAM center = MAKELPARAM(500, 400);
+            SendMessageW(hwnd, WM_MOUSEMOVE, 0, center);
+            frames();
+            for (int w = 0; w < 12; ++w) {
+                SendMessageW(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<short>(-120 * 5)), center);
+                swap->Present(0, 0);
+                Sleep(10);
+            }
+            frames();
+        };
+        const auto clickAt = [&](int x, int y) {
+            DeleteFileW(actionsPath.c_str());
+            const LPARAM pt = MAKELPARAM(x, y);
+            SendMessageW(hwnd, WM_MOUSEMOVE, 0, pt);
+            frames();
+            SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, pt);
+            frames();
+            SendMessageW(hwnd, WM_LBUTTONUP, 0, pt);
+            frames();
+            Sleep(180);
+            return ReadTextFile(actionsPath);
+        };
+
+        // 1) 房主在存档中：滚到底部，点击「解锁我的突变并满阶」与「解锁全队突变并满阶」
+        setStatus(true, true);
+        scrollCoreBottom();
+        std::string myAct, allAct;
+        for (int y = 610; y <= 680 && myAct.find("unlock_my_perks_max") == std::string::npos; y += 12) {
+            myAct = clickAt(320, y);
+        }
+        for (int y = 610; y <= 680 && allAct.find("unlock_all_perks_max") == std::string::npos; y += 12) {
+            allAct = clickAt(500, y);
+        }
+        if (myAct.find("unlock_my_perks_max") == std::string::npos ||
+            allAct.find("unlock_all_perks_max") == std::string::npos) {
+            std::printf("[FAIL] Host Section-6 mutation buttons failed! my=%s all=%s\n", myAct.c_str(), allAct.c_str());
+            return 69;
+        }
+
+        // 2) 联机客机与主菜单：按钮必须严格禁用（全高度扫描点击零触发）
+        for (const auto& blockedCase : {std::pair<bool, bool>{true, false}, std::pair<bool, bool>{false, true}}) {
+            setStatus(blockedCase.first, blockedCase.second);
+            scrollCoreBottom();
+            for (int y = 610; y <= 685; y += 15) {
+                const auto a1 = clickAt(320, y);
+                const auto a2 = clickAt(500, y);
+                if (a1.find("unlock_my_perks_max") != std::string::npos ||
+                    a2.find("unlock_all_perks_max") != std::string::npos) {
+                    std::printf("[FAIL] Mutation button was NOT disabled when inWorld=%d isHost=%d!\n",
+                                blockedCase.first ? 1 : 0, blockedCase.second ? 1 : 0);
+                    return 70;
+                }
+            }
+        }
+        // 恢复房主在档状态与滚动位置供后续 IME 回归用例使用
+        setStatus(true, true);
+        for (int w = 0; w < 12; ++w) {
+            SendMessageW(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<short>(120 * 5)), MAKELPARAM(500, 400));
+            swap->Present(0, 0);
+            Sleep(10);
+        }
+        frames();
+    }
+    std::printf("[TEST-DX11] Verified host Section-6 self/team mutation buttons; client & main-menu stay disabled!\n");
+
     // 验证内置自绘候选条（imeCandidateMode=2）在点击主菜单置顶后依然在顶层前景渲染、且鼠标点击候选字不抢焦点（ADR-0003 / Q4）
     setWantText(1, 360.0f, 260.0f);
     PumpMessages();
@@ -1127,6 +1250,7 @@ static int RunDx11Test(const std::wstring& dllPath) {
     DeleteFileW((dataDir + L"\\actions.json").c_str());
     DeleteFileW((dataDir + L"\\session.json").c_str());
     DeleteFileW((dataDir + L"\\runtime_baselines.json").c_str());
+    DeleteFileW((dataDir + L"\\update_state.json").c_str());
 
     // 正常释放并走自然进程退出（验证 DLL_PROCESS_DETACH + 永生单例退出路径返回码严格为 0，无 RtlEnterCriticalSection 闪退）
     if (swap) swap->Release();
@@ -1142,6 +1266,8 @@ static int RunDx11Test(const std::wstring& dllPath) {
 
 int wmain(int argc, wchar_t** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    // 离线自动化回归测试禁止触发真实外网 GitHub 请求，所有更新检查逻辑走确定性离线自检与缓存注入
+    SetEnvironmentVariableW(L"GQOL_DISABLE_NETWORK_UPDATE", L"1");
     if (argc < 3) {
         std::printf("Usage: overlay_regression_test <dx12|dx11> <path_to_GroundedQoLOverlay.dll>\n");
         return 99;

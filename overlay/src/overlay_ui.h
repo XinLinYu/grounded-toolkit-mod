@@ -27,4 +27,7 @@ int GetLastRenderedMapPinCount();
 /// 返回最近一帧主菜单窗口在视口内的矩形（用于回归测试验证分辨率缩小后自动回拉防越界）。
 void GetLastMenuWindowRect(float* outX, float* outY, float* outW, float* outH);
 
+/// 测试辅助：请求下一帧主菜单渲染时自动切换到“关于”标签页，便于真实图形回归测试校验渲染。
+void RequestSelectAboutTabForTest();
+
 } // namespace gqol

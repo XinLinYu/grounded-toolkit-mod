@@ -12,9 +12,11 @@
 #include "dx11_hook.h"
 #include "ipc.h"
 #include "overlay_ui.h"
+#include "update_checker.h"
 
 #include <Windows.h>
 #include <atomic>
+#include <fstream>
 #include <string>
 
 namespace {
@@ -35,9 +37,14 @@ std::wstring GetDllDirectory(HMODULE mod) {
 DWORD WINAPI InitThreadProc(LPVOID) {
     std::wstring dir = GetDllDirectory(g_selfModule);
     gqol::IpcBridge::Instance().Initialize(dir);
+    const auto initCfg = gqol::IpcBridge::Instance().GetConfigSnapshot();
+    gqol::UpdateChecker::Instance().Initialize(
+        gqol::IpcBridge::Instance().GetDataDir(),
+        initCfg->autoCheckUpdate);
     // 每次进程启动清空旧的 overlay.log，确保日志仅反映本次运行期的诊断信息
     DeleteFileW((dir + L"\\data\\overlay.log").c_str());
-    gqol::OverlayLog("GroundedQoLOverlay.dll initialized in PID=%lu", GetCurrentProcessId());
+    gqol::OverlayLog("GroundedQoLOverlay.dll v%s initialized in PID=%lu",
+                     gqol::GetCurrentAppVersion(), GetCurrentProcessId());
     gqol::InstallGraphicsHook();
     return 0;
 }
@@ -126,7 +133,114 @@ extern "C" __declspec(dllexport) void __cdecl GroundedQoL_TestPushAction(const c
     }
 }
 
-/// DLL 生命周期入口：Attach 时保证只拉起一次初始化线程，Detach 时安全卸载图形钩子与异步 IPC 线程。
+/// 供离线自动化回归测试直接校验生产级版本比对、URL 白名单、API/302 解析、摘要清洗与冷却缓存逻辑（零真实联网）。
+/// 返回 0 表示全部断言通过，非 0 返回具体失败步骤编号。
+extern "C" __declspec(dllexport) int __cdecl GroundedQoL_TestRunUpdateSelfCheck(const wchar_t* tempDataDir) {
+    if (!tempDataDir || tempDataDir[0] == L'\0') return 1;
+
+    // 1. 编译期 VERSION 注入非空且为有效稳定版
+    gqol::SemVer curVer{};
+    if (!gqol::ParseStableSemVer(gqol::GetCurrentAppVersion(), curVer)) return 2;
+
+    // 2. 语义化版本解析与大小比较（覆盖双位数版本号、前导 v 与预发布拒绝）
+    if (!gqol::IsNewerStableVersion("v1.1.10", "1.1.2")) return 3;
+    if (!gqol::IsNewerStableVersion("1.2.0", "1.1.9")) return 4;
+    if (gqol::IsNewerStableVersion("v1.1.2", "1.1.2")) return 5;
+    if (gqol::IsNewerStableVersion("1.1.1", "1.1.2")) return 6;
+    if (gqol::IsNewerStableVersion("v1.2.0-beta.1", "1.1.2")) return 7;
+    if (gqol::IsNewerStableVersion("1.2.0+build5", "1.1.2")) return 8;
+
+    // 3. 仓库 HTTPS URL 白名单校验
+    if (!gqol::IsAllowedProjectUrl(gqol::kRepoUrl)) return 9;
+    if (!gqol::IsAllowedProjectUrl("https://github.com/XinLinYu/grounded-toolkit-mod/releases/tag/v1.2.0")) return 10;
+    if (gqol::IsAllowedProjectUrl("https://github.com/XinLinYu/grounded-toolkit-mod.evil.com/releases")) return 11;
+    if (gqol::IsAllowedProjectUrl("http://github.com/XinLinYu/grounded-toolkit-mod")) return 12;
+    if (gqol::IsAllowedProjectUrl("file:///C:/Windows/System32/cmd.exe")) return 13;
+    if (gqol::IsAllowedProjectUrl("https://github.com/XinLinYu/grounded-toolkit-mod/../other")) return 14;
+    if (gqol::UpdateChecker::Instance().OpenExternalUrlAsync("file:///C:/Windows/notepad.exe")) return 15;
+
+    // 4. GitHub Releases API JSON 解析（正常正式版、草稿/预发布过滤、恶意 html_url 回落）
+    gqol::ParsedReleaseInfo apiInfo{};
+    std::string apiErr;
+    const char* validApiJson = R"({
+        "tag_name": "v1.2.0",
+        "draft": false,
+        "prerelease": false,
+        "html_url": "https://evil.example.com/phish",
+        "published_at": "2026-12-01T08:30:00Z",
+        "body": "<div>### 新特性</div>\n- **关于标签页**与[自动检查](https://example.com)\n![img](https://x/y.png)\n---"
+    })";
+    if (!gqol::ParseGitHubReleaseApiJson(validApiJson, apiInfo, apiErr)) return 16;
+    if (apiInfo.version != "1.2.0") return 17;
+    if (apiInfo.releaseUrl != "https://github.com/XinLinYu/grounded-toolkit-mod/releases/tag/v1.2.0") return 18;
+    if (apiInfo.publishedAt != "2026-12-01") return 19;
+    if (apiInfo.releaseNotes.find("关于标签页") == std::string::npos ||
+        apiInfo.releaseNotes.find("<div>") != std::string::npos ||
+        apiInfo.releaseNotes.find("![img]") != std::string::npos) {
+        return 20;
+    }
+
+    gqol::ParsedReleaseInfo prereleaseInfo{};
+    const char* preJson = R"({"tag_name":"v1.3.0","draft":false,"prerelease":true})";
+    if (gqol::ParseGitHubReleaseApiJson(preJson, prereleaseInfo, apiErr)) return 21;
+
+    // 5. 302 限流降级 Location 头解析
+    gqol::ParsedReleaseInfo redirInfo{};
+    if (!gqol::ParseReleaseRedirectLocation(
+            "https://github.com/XinLinYu/grounded-toolkit-mod/releases/tag/v1.2.5?from=latest", redirInfo)) {
+        return 22;
+    }
+    if (redirInfo.version != "1.2.5") return 23;
+    if (gqol::ParseReleaseRedirectLocation("https://evil.com/releases/tag/v9.9.9", redirInfo)) return 24;
+
+    // 6. 缓存加载、冷却期一致展示、升级自消与忽略版本/更高版本唤醒
+    const std::wstring stateFile = std::wstring(tempDataDir) + L"\\update_state.json";
+    {
+        std::ofstream ofs(stateFile, std::ios::binary | std::ios::trunc);
+        ofs << R"({
+            "lastCheckEpoch": 1764650000,
+            "latestVersion": "1.2.0",
+            "releaseUrl": "https://github.com/XinLinYu/grounded-toolkit-mod/releases/tag/v1.2.0",
+            "publishedAt": "2026-12-01",
+            "releaseNotes": "修复与新增关于页",
+            "usedRedirectFallback": false
+        })";
+    }
+
+    // 6a. 本地旧版 1.1.2 在冷却期内重启：直接命中缓存显示有更新
+    gqol::UpdateChecker::Instance().ReloadStateForTest(tempDataDir, "1.1.2", 1764653600);
+    const auto snapOld = gqol::UpdateChecker::Instance().GetSnapshot();
+    if (snapOld->status != gqol::UpdateCheckStatus::UpdateAvailable || !snapOld->fromCache) return 25;
+    if (!gqol::ShouldShowUpdateBadge(*snapOld, "")) return 26;
+    if (gqol::ShouldShowUpdateBadge(*snapOld, "1.2.0")) return 27;
+    if (!gqol::ShouldShowUpdateBadge(*snapOld, "1.1.9")) return 28;
+
+    // 6b. 玩家升级到 1.2.0 后即使仍在冷却期内：不联网即自动消去旧更新提示
+    gqol::UpdateChecker::Instance().ReloadStateForTest(tempDataDir, "1.2.0", 1764653600);
+    const auto snapUpgraded = gqol::UpdateChecker::Instance().GetSnapshot();
+    if (snapUpgraded->status != gqol::UpdateCheckStatus::UpToDate) return 29;
+    if (gqol::ShouldShowUpdateBadge(*snapUpgraded, "")) return 30;
+
+    DeleteFileW(stateFile.c_str());
+    gqol::UpdateChecker::Instance().ReloadStateForTest(tempDataDir, gqol::GetCurrentAppVersion(), 1764653600);
+    return 0;
+}
+
+/// 供离线自动化回归测试切换至“关于”标签页，验证新版状态与关于页在真实 DX12/DX11 管线中稳定渲染。
+extern "C" __declspec(dllexport) void __cdecl GroundedQoL_TestSelectAboutTab() {
+    gqol::RequestSelectAboutTabForTest();
+}
+
+/// 供离线自动化回归测试注入临时缓存目录状态（不联网），便于在真实渲染帧中验证顶部更新条与关于页布局。
+extern "C" __declspec(dllexport) void __cdecl GroundedQoL_TestReloadUpdateState(
+    const wchar_t* dataDir, const char* currentVer, long long nowEpoch) {
+    if (dataDir && dataDir[0] != L'\0') {
+        gqol::UpdateChecker::Instance().ReloadStateForTest(
+            dataDir, (currentVer && currentVer[0] != '\0') ? currentVer : gqol::GetCurrentAppVersion(), nowEpoch);
+    }
+}
+
+/// DLL 生命周期入口：Attach 时保证只拉起一次初始化线程，Detach 时安全卸载图形钩子、更新检查与异步 IPC 线程。
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
@@ -139,6 +253,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         }
     } else if (reason == DLL_PROCESS_DETACH) {
         const bool processTerminating = (reserved != nullptr);
+        gqol::UpdateChecker::Instance().Shutdown(processTerminating);
         gqol::UninstallGraphicsHook(processTerminating);
         gqol::IpcBridge::Instance().Shutdown(processTerminating);
     }
