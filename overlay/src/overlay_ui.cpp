@@ -33,6 +33,8 @@ namespace gqol {
 namespace {
 
 std::atomic<int> g_lastRenderedPinCount{0};
+std::mutex g_clientCraftStatusMutex;
+std::string g_lastClientCraftStatusText;
 bool g_prevMapOpenLogged = false;
 bool g_loggedNativeTransformForCurrentOpen = false;
 
@@ -1153,19 +1155,28 @@ void RenderModMenuWindow(const ModConfig& immutableCfg, ModConfig& cfg, bool& cf
             ImGui::Spacing();
 
             // 4. 工作台建设、合成与制作无需材料立刻完成
-            ImGui::TextColored(ImVec4(0.95f, 0.65f, 1.0f, 1.0f), "4. 无材料秒建与免费合成（工作台/建筑/工具制作，不影响成就）");
+            ImGui::TextColored(ImVec4(0.95f, 0.65f, 1.0f, 1.0f), "4. 无材料秒建与免费制作（不影响成就）");
             ImGui::BeginDisabled(isClientBlocked);
             if (ImGui::Checkbox("建造无需材料立刻建成（含工作台等全部建筑蓝图，房主开启全队生效）##instbuild", &cfg.instantBuildEnabled)) {
                 cfgDirty = true;
             }
+            if (ImGui::Checkbox("全队免费制作（房主开启后全队兼容客机自动同步）##teamfreecraft", &cfg.teamFreeCraftEnabled)) {
+                cfgDirty = true;
+            }
+            if (ImGui::Checkbox("全队解锁全部制作与建筑配方（房主开启后全队兼容客机自动同步）##teamunlockall", &cfg.teamUnlockAllRecipes)) {
+                cfgDirty = true;
+            }
             ImGui::EndDisabled();
-            if (ImGui::Checkbox("工作台/背包免费合成、修理与武器防具升级（无需材料，不含纺车/烤炉/研磨机等队列加工台）##freecraft", &cfg.freeCraftEnabled)) {
+
+            const bool personalCraftBlocked = isClientBlocked && !status.hostCraftSynced;
+            ImGui::BeginDisabled(personalCraftBlocked);
+            if (ImGui::Checkbox("个人免费制作、修理与武器防具升级（无需材料，不含纺车/烤炉/研磨机等队列加工台）##freecraft", &cfg.freeCraftEnabled)) {
                 cfgDirty = true;
             }
-            if (ImGui::Checkbox("同时解锁全部制作与建筑配方（可选）##unlockall", &cfg.unlockAllRecipes)) {
+            if (ImGui::Checkbox("个人解锁全部制作与建筑配方（可选）##unlockall", &cfg.unlockAllRecipes)) {
                 cfgDirty = true;
             }
-            if (ImGui::Button("一键全开（秒建 + 免费制作）")) {
+            if (ImGui::Button(isClientBlocked ? "一键开启个人免费制作" : "一键全开（秒建 + 个人免费制作）")) {
                 if (!isClientBlocked) {
                     cfg.instantBuildEnabled = true;
                 }
@@ -1176,23 +1187,67 @@ void RenderModMenuWindow(const ModConfig& immutableCfg, ModConfig& cfg, bool& cf
             if (ImGui::Button("一键关闭无材料模式")) {
                 if (!isClientBlocked) {
                     cfg.instantBuildEnabled = false;
+                    cfg.teamFreeCraftEnabled = false;
+                    cfg.teamUnlockAllRecipes = false;
                 }
                 cfg.freeCraftEnabled = false;
                 cfg.unlockAllRecipes = false;
                 cfgDirty = true;
             }
+            ImGui::EndDisabled();
             ImGui::SameLine();
             ImGui::BeginDisabled(isClientBlocked);
             if (ImGui::Button("一键建成已放置的未完工蓝图")) {
                 IpcBridge::Instance().PushAction("build_all_blueprints");
             }
             ImGui::EndDisabled();
-            if (isClientBlocked) {
-                ImGui::TextColored(
-                    ImVec4(1.0f, 0.72f, 0.32f, 1.0f),
-                    "联机客机提示：秒建与一键建成未完工蓝图仅由房主端生效；免费制作需房主与客机均勾选才会在制作界面点亮按钮。");
-            } else {
-                ImGui::TextDisabled("说明：秒建对全队放置的蓝图即时生效；免费制作覆盖背包/工作台合成、修理与强化（队列加工台保持原版规则），联机客机需同步勾选。");
+            if (isClientBlocked && status.hostCraftSynced) {
+                const bool freePending =
+                    status.clientFreeCraftPending || (cfg.freeCraftEnabled != status.clientFreeCraftConfirmed);
+                const bool unlockPending =
+                    status.clientUnlockAllPending || (cfg.unlockAllRecipes != status.clientUnlockAllConfirmed);
+                const auto formatClientCraftLabel = [](bool hostTeamOn, bool desiredOn, bool confirmedOn,
+                                                       bool liveOn, bool pending, const char* vanillaLabel) {
+                    if (hostTeamOn) {
+                        if (pending) return "已开启（房主全队同步，个人待同步）";
+                        return confirmedOn ? "已开启（房主全队 + 个人）" : "已开启（房主全队同步）";
+                    }
+                    if (pending) {
+                        return desiredOn ? "待同步（等待房主确认开启）" : "待同步（等待房主确认关闭）";
+                    }
+                    return (liveOn && confirmedOn) ? "已开启（客机个人）" : vanillaLabel;
+                };
+                const char* freeText = formatClientCraftLabel(
+                    status.hostFreeCraft, cfg.freeCraftEnabled, status.clientFreeCraftConfirmed,
+                    status.liveFreeCraft, freePending, "原版消耗");
+                const char* unlockText = formatClientCraftLabel(
+                    status.hostUnlockAllRecipes, cfg.unlockAllRecipes, status.clientUnlockAllConfirmed,
+                    status.liveUnlockAllRecipes, unlockPending, "原版进度");
+                char craftLine[256];
+                std::snprintf(
+                    craftLine, sizeof(craftLine),
+                    "联机客机（兼容房主）：免费制作 [%s] | 解锁全配方 [%s]（全队关闭时可自行勾选个人开关）",
+                    freeText, unlockText);
+                {
+                    std::lock_guard<std::mutex> lk(g_clientCraftStatusMutex);
+                    g_lastClientCraftStatusText = craftLine;
+                }
+                ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.32f, 1.0f), "%s", craftLine);
+            }
+            if (isClientBlocked && !status.hostCraftSynced) {
+                const char* unsyncedLine = "当前为联机客机，未检测到兼容房主：免费制作与全配方解锁维持原版规则。";
+                {
+                    std::lock_guard<std::mutex> lk(g_clientCraftStatusMutex);
+                    g_lastClientCraftStatusText = unsyncedLine;
+                }
+                ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.32f, 1.0f), "%s", unsyncedLine);
+            }
+            if (!isClientBlocked) {
+                {
+                    std::lock_guard<std::mutex> lk(g_clientCraftStatusMutex);
+                    g_lastClientCraftStatusText.clear();
+                }
+                ImGui::TextDisabled("全队开关由房主广播给兼容客机；全队关闭时，房主与兼容客机均可按个人开关独立生效（队列加工台保持原版）。");
             }
 
             ImGui::Spacing();
@@ -1441,12 +1496,12 @@ void RenderModMenuWindow(const ModConfig& immutableCfg, ModConfig& cfg, bool& cf
 
             ImGui::Separator();
             ImGui::TextColored(ImVec4(1.0f, 0.82f, 0.40f, 1.0f), "多人联机（房主 / 客机）说明：");
-            ImGui::BulletText("玩家伤害倍率、怪物伤害倍率、采集入包与搬运倍率、原版路标与原版热区扫描：仅房主安装即可全队生效。");
+            ImGui::BulletText("玩家伤害倍率、怪物伤害倍率、采集入包与搬运倍率、无材料秒建、原版路标与原版热区扫描：仅房主安装即可全队生效。");
             ImGui::BulletText("M 地图自由勾选追踪：主机与客机各自独立保存、互不共享（客机可独立追踪全图植被与周边同步范围内的采集点/生物/宝箱）；乳牙与高级乳牙全队共享同步。");
             ImGui::BulletText("列表右侧的 [原版热区(全队)] 与悬停按 G/Ctrl+左键 放置的原版路标调用游戏原版联机机制，会对全队生效。");
             ImGui::BulletText("死亡背包保留、免除死亡耐久惩罚与一键找回背包：仅限房主操作，开启死亡保留后全队共享；房主点击“找回全队背包”可将在线队友的掉落背包送至各自脚边（离线玩家背包送至房主脚边）。");
             ImGui::BulletText("突变一键解锁并满阶：仅限房主操作，支持“解锁我的突变”与“解锁全队突变”两种范围；房主点击全队按钮后由游戏原生同步给所有在线队友（含未装 Mod 或跨平台队友）并随存档保存。");
-            ImGui::BulletText("物品堆叠上限倍率：房主可直接享受大堆叠；队友安装绿色分享包后可同步享受大堆叠、免费制作与客机独立 M 地图追踪。");
+            ImGui::BulletText("物品堆叠上限倍率与免费制作：房主可独立开关「全队免费制作/全队解锁配方」自动同步给兼容客机；全队关闭时，兼容房主与客机也可各自勾选「个人免费制作/个人解锁配方」互不影响（加入原版房主时维持原版规则）。");
             ImGui::BulletText("本插件不会将存档切换为“自定义模式”，不影响 Steam 成就解锁。");
             ImGui::EndTabItem();
         }
@@ -1657,6 +1712,13 @@ void GetLastMenuWindowRect(float* outX, float* outY, float* outW, float* outH) {
 
 void RequestSelectAboutTabForTest() {
     g_selectAboutTabNextFrame.store(true, std::memory_order_relaxed);
+}
+
+int GetLastClientCraftStatusTextForTest(char* outBuf, int bufSize) {
+    if (!outBuf || bufSize <= 0) return 0;
+    std::lock_guard<std::mutex> lk(g_clientCraftStatusMutex);
+    const int n = std::snprintf(outBuf, static_cast<size_t>(bufSize), "%s", g_lastClientCraftStatusText.c_str());
+    return (n > 0) ? n : 0;
 }
 
 } // namespace gqol

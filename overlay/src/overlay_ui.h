@@ -30,4 +30,7 @@ void GetLastMenuWindowRect(float* outX, float* outY, float* outW, float* outH);
 /// 测试辅助：请求下一帧主菜单渲染时自动切换到“关于”标签页，便于真实图形回归测试校验渲染。
 void RequestSelectAboutTabForTest();
 
+/// 测试辅助：读取最近一帧联机客机第 4 节渲染的状态文案（用于验证待同步与房主确认切换）。
+int GetLastClientCraftStatusTextForTest(char* outBuf, int bufSize);
+
 } // namespace gqol

@@ -44,10 +44,12 @@ struct ModConfig {
     bool harvestAffectHauling = true;
     bool harvestAffectPickup = true;
 
-    // 4. 建造与工作台免费秒做（无需任何材料）
+    // 4. 建造与工作台免费秒做（无需任何材料；个人开关与房主全队开关分离）
     bool instantBuildEnabled = false;
     bool freeCraftEnabled = false;
     bool unlockAllRecipes = false;
+    bool teamFreeCraftEnabled = false;
+    bool teamUnlockAllRecipes = false;
 
     // 5. 死亡保护（默认关闭，仅在房主端原地覆写运行时设置，不影响 Steam 成就）
     bool keepInventoryOnDeath = false;      ///< 死亡背包保留：死亡时保留背包内全部物品、不生成掉落背包
@@ -146,6 +148,15 @@ struct RuntimeStatus {
     float baseEnemyDamage = 1.0f;              ///< 当前难度的怪物伤害原版基准倍率
     bool liveKeepInventoryOnDeath = false;     ///< 游戏内实时生效的死亡背包保留状态
     bool liveNoDeathDurabilityPenalty = false; ///< 游戏内实时生效的死亡耐久惩罚免除状态
+    bool liveFreeCraft = false;                ///< 游戏内实时生效的免费制作状态（房主全队同步或个人开启）
+    bool liveUnlockAllRecipes = false;         ///< 游戏内实时生效的解锁全部配方状态（房主全队同步或个人开启）
+    bool hostCraftSynced = false;              ///< 联机客机是否已检测到兼容房主工具箱同步信号
+    bool hostFreeCraft = false;                ///< 房主全队免费制作同步状态
+    bool hostUnlockAllRecipes = false;         ///< 房主全队解锁全部配方同步状态
+    bool clientFreeCraftConfirmed = false;     ///< 当前房主已确认应用本客机的个人免费制作
+    bool clientUnlockAllConfirmed = false;     ///< 当前房主已确认应用本客机的个人解锁全配方
+    bool clientFreeCraftPending = false;       ///< 本客机个人免费制作开关变更正在等待当前房主确认
+    bool clientUnlockAllPending = false;       ///< 本客机个人解锁全配方开关变更正在等待当前房主确认
     int uncollectedMilkMolars = 0;
     int uncollectedMegaMolars = 0;
     int totalMilkMolars = 0;

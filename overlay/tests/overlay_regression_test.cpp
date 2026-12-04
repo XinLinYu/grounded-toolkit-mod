@@ -46,6 +46,7 @@ using GetClickedCandFn = int(__cdecl*)();
 using PushActionTestFn = void(__cdecl*)(const char*, const char*);
 using UpdateSelfCheckFn = int(__cdecl*)(const wchar_t*);
 using ReloadUpdateStateFn = void(__cdecl*)(const wchar_t*, const char*, long long);
+using GetClientCraftTextFn = int(__cdecl*)(char*, int);
 
 static int g_origSetCursorCalls = 0;
 static int g_origMouseDownCalls = 0;
@@ -306,6 +307,8 @@ static int RunDx12Test(const std::wstring& dllPath) {
         std::string cfgText = ReadTextFile(dataDir + L"\\config.json");
         if (cfgText.find("\"keepInventoryOnDeath\": false") == std::string::npos ||
             cfgText.find("\"noDeathDurabilityPenalty\": false") == std::string::npos ||
+            cfgText.find("\"teamFreeCraftEnabled\": false") == std::string::npos ||
+            cfgText.find("\"teamUnlockAllRecipes\": false") == std::string::npos ||
             cfgText.find("\"imeCandidateMode\": 0") == std::string::npos ||
             cfgText.find("\"autoCheckUpdate\": true") == std::string::npos ||
             cfgText.find("\"ignoredUpdateVersion\": \"\"") == std::string::npos) {
@@ -321,6 +324,7 @@ static int RunDx12Test(const std::wstring& dllPath) {
             return 71;
         }
         std::printf("[TEST-DX12] Verified update checker SemVer / URL allowlist / API & 302 parse / cooldown cache!\n");
+
 
         // 1b. 断言新进程启动自动生成 session.json（含当前 PID）并清理过期 runtime_baselines.json
         std::string sessText = ReadTextFile(dataDir + L"\\session.json");
@@ -601,22 +605,36 @@ static int RunDx12Test(const std::wstring& dllPath) {
 
     // 6. 验证窗口主线程按需 IME 激活、组词期 Esc 防误关、WM_IME_CHAR 中文输入与失焦还原（ADR-0003 / Issue #1）
     {
+        auto waitImeState = [&](bool expectActive) {
+            for (int w = 0; w < 15; ++w) {
+                PumpMessages();
+                const bool activeBit = ((queryState() & (1 << 5)) != 0);
+                HIMC probe = ::ImmGetContext(hwnd);
+                const bool hasHimc = (probe != nullptr);
+                if (probe) ::ImmReleaseContext(hwnd, probe);
+                if (activeBit == expectActive && hasHimc == expectActive) return;
+                Sleep(10);
+            }
+        };
+
         // 6a. 打开菜单但未点击输入框前，IME 仍保持 UE4 的禁用态（防跑图误触）
+        PumpMessages();
         if (HIMC beforeFocus = ::ImmGetContext(hwnd)) {
             ::ImmReleaseContext(hwnd, beforeFocus);
-            std::printf("[FAIL] IME should remain detached before any textbox gets focus!\n");
+            std::printf("[FAIL] IME should remain detached before any textbox gets focus! himc=%p state=0x%X fg=%p active=%p hwnd=%p\n",
+                        beforeFocus, queryState(), ::GetForegroundWindow(), ::GetActiveWindow(), hwnd);
             return 38;
         }
 
         // 6b. 模拟点击搜索框获焦 -> 窗口线程自动解绑 UE4 的 TSFDisabledDocumentManager 并恢复 CUAS/HIMC
         setWantText(1, 220.0f, 340.0f);
-        PumpMessages();
+        waitImeState(true);
         HIMC activeHimc = ::ImmGetContext(hwnd);
         int stIme = queryState();
         if (!activeHimc || (stIme & (1 << 5)) == 0) {
             if (activeHimc) ::ImmReleaseContext(hwnd, activeHimc);
-            std::printf("[FAIL] Window-thread IME failed to activate on textbox focus! himc=%p state=0x%X\n",
-                        activeHimc, stIme);
+            std::printf("[FAIL] Window-thread IME failed to activate on textbox focus! himc=%p state=0x%X fg=%p active=%p hwnd=%p\n",
+                        activeHimc, stIme, ::GetForegroundWindow(), ::GetActiveWindow(), hwnd);
             return 39;
         }
         ::ImmReleaseContext(hwnd, activeHimc);
@@ -630,8 +648,8 @@ static int RunDx12Test(const std::wstring& dllPath) {
             bool missingCuasWhenHadOrig = (origCuasDoc != nullptr && curDoc == nullptr);
             if (curDoc) curDoc->Release();
             if (stillDisabled || missingCuasWhenHadOrig) {
-                std::printf("[FAIL] UE4 TSFDisabledDocumentManager was NOT detached cleanly! curDoc=%p disabled=%p origCuas=%p\n",
-                            curDoc, ue4DisabledDoc, origCuasDoc);
+                std::printf("[FAIL] UE4 TSFDisabledDocumentManager was NOT detached cleanly! curDoc=%p disabled=%p origCuas=%p fg=%p active=%p hwnd=%p\n",
+                            curDoc, ue4DisabledDoc, origCuasDoc, ::GetForegroundWindow(), ::GetActiveWindow(), hwnd);
                 return 47;
             }
         }
@@ -675,14 +693,15 @@ static int RunDx12Test(const std::wstring& dllPath) {
             return 44;
         }
         SendMessageW(hwnd, WM_SETFOCUS, 0, 0);
-        PumpMessages();
+        waitImeState(true);
 
         // 6f. 文本框失焦 -> 窗口线程精确还原 UE4 禁用 IME 与 TSFDisabledDocumentManager 状态
         setWantText(0, 0.0f, 0.0f);
-        PumpMessages();
+        waitImeState(false);
         if (HIMC afterBlur = ::ImmGetContext(hwnd)) {
             ::ImmReleaseContext(hwnd, afterBlur);
-            std::printf("[FAIL] IME was NOT detached back to UE4 state after textbox blur!\n");
+            std::printf("[FAIL] IME was NOT detached back to UE4 state after textbox blur! himc=%p state=0x%X\n",
+                        afterBlur, queryState());
             return 45;
         }
         if (tsfMgr && ue4DisabledDoc) {
@@ -694,7 +713,8 @@ static int RunDx12Test(const std::wstring& dllPath) {
             bool restoredOk = (restoredDoc == ue4DisabledDoc);
             if (restoredDoc) restoredDoc->Release();
             if (!restoredOk) {
-                std::printf("[FAIL] UE4 TSFDisabledDocumentManager was NOT restored after textbox blur!\n");
+                std::printf("[FAIL] UE4 TSFDisabledDocumentManager was NOT restored after textbox blur! restored=%p expected=%p\n",
+                            restoredDoc, ue4DisabledDoc);
                 return 48;
             }
         }
@@ -929,7 +949,9 @@ static int RunDx11Test(const std::wstring& dllPath) {
     auto injectIme = reinterpret_cast<InjectImeCandFn>(GetProcAddress(mod, "GroundedQoL_TestInjectImeCandidates"));
     auto getClickedCand = reinterpret_cast<GetClickedCandFn>(GetProcAddress(mod, "GroundedQoL_TestGetLastClickedCandidate"));
     auto pushAction = reinterpret_cast<PushActionTestFn>(GetProcAddress(mod, "GroundedQoL_TestPushAction"));
-    if (!queryState || !expireBanner || !setWantText || !injectIme || !getClickedCand || !pushAction) return 22;
+    auto getClientCraftText =
+        reinterpret_cast<GetClientCraftTextFn>(GetProcAddress(mod, "GroundedQoL_TestGetClientCraftStatusText"));
+    if (!queryState || !expireBanner || !setWantText || !injectIme || !getClickedCand || !pushAction || !getClientCraftText) return 22;
 
     Sleep(800);
 
@@ -1168,6 +1190,141 @@ static int RunDx11Test(const std::wstring& dllPath) {
                                 blockedCase.first ? 1 : 0, blockedCase.second ? 1 : 0);
                     return 70;
                 }
+            }
+        }
+        // 3) 联机客机第 4 节（CRAFT-01A）：
+        //    - 原版房主（hostCraftSynced=false）：个人开关与房主全队开关均禁点，点击零改写 config.json 且零触发 build_all_blueprints；
+        //    - 兼容房主全队关闭（hostCraftSynced=true, hostFreeCraft=false）：房主专有开关（秒建/全队/一键建完蓝图）仍禁用，
+        //      客机点击开启个人免费制作后，在房主尚未确认前菜单必须显示「待同步」（严禁提前显示「已开启（客机个人）」），
+        //      房主确认后才显示「已开启（客机个人）」，取消勾选后再次显示「待同步」直至房主确认关闭恢复「原版消耗」！
+        {
+            const auto writeClientCraftStatus = [&](bool synced, bool hostFree, bool hostUnlock, bool liveFree,
+                                                    bool liveUnlock, bool freeConfirmed, bool unlockConfirmed,
+                                                    bool freePending, bool unlockPending) {
+                std::ofstream st(dataDir + L"\\status.json", std::ios::binary | std::ios::trunc);
+                st << "{\"inWorld\":true,\"isHost\":false"
+                   << ",\"hostCraftSynced\":" << (synced ? "true" : "false")
+                   << ",\"hostFreeCraft\":" << (hostFree ? "true" : "false")
+                   << ",\"hostUnlockAllRecipes\":" << (hostUnlock ? "true" : "false")
+                   << ",\"liveFreeCraft\":" << (liveFree ? "true" : "false")
+                   << ",\"liveUnlockAllRecipes\":" << (liveUnlock ? "true" : "false")
+                   << ",\"clientFreeCraftConfirmed\":" << (freeConfirmed ? "true" : "false")
+                   << ",\"clientUnlockAllConfirmed\":" << (unlockConfirmed ? "true" : "false")
+                   << ",\"clientFreeCraftPending\":" << (freePending ? "true" : "false")
+                   << ",\"clientUnlockAllPending\":" << (unlockPending ? "true" : "false") << "}";
+                st.close();
+                Sleep(450);
+                PumpMessages();
+                frames();
+            };
+            const auto readRenderedCraftLine = [&]() {
+                char buf[512] = {};
+                getClientCraftText(buf, static_cast<int>(sizeof(buf)));
+                return std::string(buf);
+            };
+
+            // 保持底部滚动视图（第 4 节位于 y≈280..480，避开第 3 节采集开关）
+            scrollCoreBottom();
+
+            // 3a) 原版房主：点击第 4 节全区域不得改写 config.json 或触发 build_all_blueprints
+            writeClientCraftStatus(false, false, false, false, false, false, false, false, false);
+            const std::string vanillaLine = readRenderedCraftLine();
+            if (vanillaLine.find("未检测到兼容房主") == std::string::npos) {
+                std::printf("[FAIL] Vanilla host client status line unexpected: %s\n", vanillaLine.c_str());
+                return 71;
+            }
+            const std::string cfgBeforeVanilla = ReadTextFile(dataDir + L"\\config.json");
+            for (int y = 300; y <= 540; y += 20) {
+                const auto act = clickAt(320, y);
+                if (act.find("build_all_blueprints") != std::string::npos) {
+                    std::printf("[FAIL] Client triggered build_all_blueprints under vanilla host!\n");
+                    return 71;
+                }
+            }
+            Sleep(200);
+            const std::string cfgAfterVanilla = ReadTextFile(dataDir + L"\\config.json");
+            if (cfgAfterVanilla != cfgBeforeVanilla) {
+                std::printf("[FAIL] Client clicking Section 4 under vanilla host mutated config.json! cfg=%s\n", cfgAfterVanilla.c_str());
+                return 72;
+            }
+
+            // 3b) 兼容房主全队关闭：客机点击开启个人免费制作，在房主未确认前必须显示「待同步」，绝不可提前显示「已开启（客机个人）」
+            writeClientCraftStatus(true, false, false, false, false, false, false, false, false);
+            bool toggledPersonalFree = false;
+            int personalFreeClickY = -1;
+            for (int y = 300; y <= 540 && !toggledPersonalFree; y += 14) {
+                const auto act = clickAt(320, y);
+                if (act.find("build_all_blueprints") != std::string::npos) {
+                    std::printf("[FAIL] Client triggered build_all_blueprints under compatible host!\n");
+                    return 73;
+                }
+                Sleep(160);
+                const std::string curCfg = ReadTextFile(dataDir + L"\\config.json");
+                if (curCfg.find("\"instantBuildEnabled\": true") != std::string::npos ||
+                    curCfg.find("\"teamFreeCraftEnabled\": true") != std::string::npos ||
+                    curCfg.find("\"teamUnlockAllRecipes\": true") != std::string::npos) {
+                    std::printf("[FAIL] Client unexpectedly toggled host-only Section 4 setting! cfg=%s\n", curCfg.c_str());
+                    return 74;
+                }
+                if (curCfg.find("\"freeCraftEnabled\": true") != std::string::npos) {
+                    toggledPersonalFree = true;
+                    personalFreeClickY = y;
+                }
+            }
+            if (!toggledPersonalFree) {
+                std::printf("[FAIL] Client could NOT toggle personal freeCraftEnabled under compatible host (CRAFT-01A)!\n");
+                return 75;
+            }
+
+            // 模拟房主尚未处理偏好（即使 Lua 侧上报 pending=true 且 confirmed=false）：菜单必须报待同步而非已开启
+            writeClientCraftStatus(true, false, false, false, false, false, false, true, false);
+            const std::string pendingOnLine = readRenderedCraftLine();
+            if (pendingOnLine.find("待同步") == std::string::npos ||
+                pendingOnLine.find("已开启（客机个人）") != std::string::npos) {
+                std::printf("[FAIL] Client menu showed enabled before host confirmation (CRAFT-01A)! line=%s\n",
+                            pendingOnLine.c_str());
+                return 76;
+            }
+
+            // 3c) 房主确认个人免费制作开启：菜单此时才显示「已开启（客机个人）」
+            writeClientCraftStatus(true, false, false, true, false, true, false, false, false);
+            const std::string confirmedOnLine = readRenderedCraftLine();
+            if (confirmedOnLine.find("已开启（客机个人）") == std::string::npos ||
+                confirmedOnLine.find("待同步") != std::string::npos) {
+                std::printf("[FAIL] Client menu did NOT show confirmed personal enabled! line=%s\n",
+                            confirmedOnLine.c_str());
+                return 77;
+            }
+
+            // 3d) 客机取消勾选个人免费制作且房主延迟确认关闭：菜单必须显示「待同步（等待房主确认关闭）」而非已开启或原版消耗
+            clickAt(320, personalFreeClickY);
+            Sleep(160);
+            writeClientCraftStatus(true, false, false, false, false, true, false, true, false);
+            const std::string pendingOffLine = readRenderedCraftLine();
+            if (pendingOffLine.find("待同步") == std::string::npos ||
+                pendingOffLine.find("已开启（客机个人）") != std::string::npos ||
+                pendingOffLine.find("原版消耗") != std::string::npos) {
+                std::printf("[FAIL] Client menu did NOT show pending-off before host confirms close! line=%s\n",
+                            pendingOffLine.c_str());
+                return 78;
+            }
+
+            // 3e) 房主确认关闭后恢复显示「原版消耗」
+            writeClientCraftStatus(true, false, false, false, false, false, false, false, false);
+            const std::string confirmedOffLine = readRenderedCraftLine();
+            if (confirmedOffLine.find("原版消耗") == std::string::npos ||
+                confirmedOffLine.find("待同步") != std::string::npos) {
+                std::printf("[FAIL] Client menu did NOT return to vanilla label after host confirmed close! line=%s\n",
+                            confirmedOffLine.c_str());
+                return 79;
+            }
+
+            // 3f) 注入兼容房主全队同步双开状态，验证联机客机提示显示全队同步
+            writeClientCraftStatus(true, true, true, true, true, false, false, false, false);
+            const std::string teamOnLine = readRenderedCraftLine();
+            if (teamOnLine.find("已开启（房主全队同步）") == std::string::npos) {
+                std::printf("[FAIL] Client menu did NOT show team-synced label! line=%s\n", teamOnLine.c_str());
+                return 80;
             }
         }
         // 恢复房主在档状态与滚动位置供后续 IME 回归用例使用

@@ -1,0 +1,295 @@
+diff --git a/deps/third/PolyHook_2_0/CMakeLists.txt b/deps/third/PolyHook_2_0/CMakeLists.txt
+index 7493f51..ca9db39 100644
+--- a/deps/third/PolyHook_2_0/CMakeLists.txt
++++ b/deps/third/PolyHook_2_0/CMakeLists.txt
+@@ -42,6 +42,8 @@ unset(MSVC)
+ FetchContent_MakeAvailable(PolyHook2)
+ include("${CMAKE_CURRENT_LIST_DIR}/patch_iat.cmake")
+ ue4ss_patch_polyhook_iat("${polyhook2_SOURCE_DIR}")
++include("${CMAKE_CURRENT_LIST_DIR}/patch_trampoline_virtualalloc.cmake")
++ue4ss_patch_polyhook_trampoline_virtualalloc("${polyhook2_SOURCE_DIR}")
+ 
+ # Override PolyHook's C++ standard to match ours
+ if(TARGET PolyHook_2)
+diff --git a/deps/third/PolyHook_2_0/patch_trampoline_virtualalloc.cmake b/deps/third/PolyHook_2_0/patch_trampoline_virtualalloc.cmake
+new file mode 100644
+index 0000000..9334cd4
+--- /dev/null
++++ b/deps/third/PolyHook_2_0/patch_trampoline_virtualalloc.cmake
+@@ -0,0 +1,276 @@
++function(ue4ss_patch_polyhook_trampoline_virtualalloc source_directory)
++    # 1. Patch polyhook2/Detour/ADetour.hpp: declare dedicated VirtualAlloc/VirtualProtect(RX)/VirtualFree helpers and ensure ~Detour frees m_trampoline
++    set(adetour_hpp "${source_directory}/polyhook2/Detour/ADetour.hpp")
++    file(READ "${adetour_hpp}" hpp_src)
++
++    set(hpp_marker "allocateTrampolineBuffer")
++    string(FIND "${hpp_src}" "${hpp_marker}" hpp_patched)
++    if(hpp_patched EQUAL -1)
++        set(hpp_dtor_orig [=[    virtual ~Detour() {
++        if (m_hooked) {
++            unHook();
++        }
++    }]=])
++        set(hpp_dtor_new [=[    virtual ~Detour() {
++        if (m_hooked) {
++            unHook();
++        }
++        if (m_trampoline != 0) {
++            freeTrampolineBuffer(m_trampoline);
++            m_trampoline = 0;
++        }
++    }]=])
++        string(FIND "${hpp_src}" "${hpp_dtor_orig}" pos_dtor)
++        if(pos_dtor EQUAL -1)
++            message(FATAL_ERROR "PolyHook ADetour.hpp ~Detour signature changed: ${adetour_hpp}")
++        endif()
++        string(REPLACE "${hpp_dtor_orig}" "${hpp_dtor_new}" hpp_src "${hpp_src}")
++
++        set(hpp_prot_orig [=[    uint64_t m_trampoline = 0;
++    uint16_t m_trampolineSz = 0;]=])
++        set(hpp_prot_new [=[    uint64_t m_trampoline = 0;
++    uint16_t m_trampolineSz = 0;
++
++    static uint64_t allocateTrampolineBuffer(uint16_t size);
++    static bool finalizeTrampolineBuffer(uint64_t addr, uint16_t size);
++    static void freeTrampolineBuffer(uint64_t addr);]=])
++        string(FIND "${hpp_src}" "${hpp_prot_orig}" pos_prot)
++        if(pos_prot EQUAL -1)
++            message(FATAL_ERROR "PolyHook ADetour.hpp m_trampoline member changed: ${adetour_hpp}")
++        endif()
++        string(REPLACE "${hpp_prot_orig}" "${hpp_prot_new}" hpp_src "${hpp_src}")
++        file(WRITE "${adetour_hpp}" "${hpp_src}")
++        message(STATUS "Patched PolyHook ADetour.hpp for isolated VirtualAlloc trampolines")
++    endif()
++
++    # 2. Patch sources/ADetour.cpp: implement Windows VirtualAlloc + VirtualProtect(PAGE_EXECUTE_READ) + FlushInstructionCache + VirtualFree
++    set(adetour_cpp "${source_directory}/sources/ADetour.cpp")
++    file(READ "${adetour_cpp}" acpp_src)
++
++    string(FIND "${acpp_src}" "Detour::allocateTrampolineBuffer" acpp_patched)
++    if(acpp_patched EQUAL -1)
++        set(acpp_inc_orig [=[#include "polyhook2/Detour/ADetour.hpp"
++
++#include <cmath>
++
++namespace PLH {]=])
++        set(acpp_inc_new [=[#include "polyhook2/Detour/ADetour.hpp"
++
++#include <cmath>
++#if defined(POLYHOOK2_OS_WINDOWS)
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <Windows.h>
++#endif
++
++namespace PLH {
++
++uint64_t Detour::allocateTrampolineBuffer(const uint16_t size) {
++    if (size == 0) {
++        return 0;
++    }
++#if defined(POLYHOOK2_OS_WINDOWS)
++    void* mem = VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
++    return reinterpret_cast<uint64_t>(mem);
++#else
++    return reinterpret_cast<uint64_t>(new uint8_t[size]);
++#endif
++}
++
++bool Detour::finalizeTrampolineBuffer(const uint64_t addr, const uint16_t size) {
++    if (addr == 0 || size == 0) {
++        return false;
++    }
++#if defined(POLYHOOK2_OS_WINDOWS)
++    DWORD oldProt = 0;
++    if (!VirtualProtect(reinterpret_cast<LPVOID>(addr), size, PAGE_EXECUTE_READ, &oldProt)) {
++        return false;
++    }
++    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr), size);
++    return true;
++#else
++    return true;
++#endif
++}
++
++void Detour::freeTrampolineBuffer(const uint64_t addr) {
++    if (addr == 0) {
++        return;
++    }
++#if defined(POLYHOOK2_OS_WINDOWS)
++    VirtualFree(reinterpret_cast<LPVOID>(addr), 0, MEM_RELEASE);
++#else
++    delete[] reinterpret_cast<uint8_t*>(addr);
++#endif
++}]=])
++        string(FIND "${acpp_src}" "${acpp_inc_orig}" pos_ainc)
++        if(pos_ainc EQUAL -1)
++            message(FATAL_ERROR "PolyHook ADetour.cpp header layout changed: ${adetour_cpp}")
++        endif()
++        string(REPLACE "${acpp_inc_orig}" "${acpp_inc_new}" acpp_src "${acpp_src}")
++
++        set(acpp_del_orig [=[    if (m_trampoline != NULL) {
++        delete[](uint8_t*) m_trampoline;
++        m_trampoline = NULL;
++    }]=])
++        set(acpp_del_new [=[    if (m_trampoline != NULL) {
++        freeTrampolineBuffer(m_trampoline);
++        m_trampoline = NULL;
++    }]=])
++        string(FIND "${acpp_src}" "${acpp_del_orig}" pos_adel)
++        if(pos_adel EQUAL -1)
++            message(FATAL_ERROR "PolyHook ADetour.cpp unHook delete[] changed: ${adetour_cpp}")
++        endif()
++        string(REPLACE "${acpp_del_orig}" "${acpp_del_new}" acpp_src "${acpp_src}")
++        file(WRITE "${adetour_cpp}" "${acpp_src}")
++        message(STATUS "Patched PolyHook ADetour.cpp for isolated VirtualAlloc/VirtualFree")
++    endif()
++
++    # 3. Patch sources/x64Detour.cpp: isolate m_trampoline off shared process heap and lock to PAGE_EXECUTE_READ (W^X)
++    set(x64_cpp "${source_directory}/sources/x64Detour.cpp")
++    file(READ "${x64_cpp}" x64_src)
++
++    string(FIND "${x64_src}" "allocateTrampolineBuffer" x64_patched)
++    if(x64_patched EQUAL -1)
++        set(x64_alloc_orig [=[    // allocate new trampoline before deleting old to increase odds of new mem address
++    auto tmpTrampoline = (uint64_t) new uint8_t[m_trampolineSz];
++    if (m_trampoline != NULL) {
++        delete[] (uint8_t*) m_trampoline;
++    }]=])
++        set(x64_alloc_new [=[    // Allocate dedicated VirtualAlloc page(s) completely isolated from the shared Windows process heap
++    auto tmpTrampoline = allocateTrampolineBuffer(m_trampolineSz);
++    if (tmpTrampoline == 0) {
++        Log::log("Failed to allocate isolated VirtualAlloc trampoline page", ErrorLevel::SEV);
++        return false;
++    }
++    if (m_trampoline != NULL) {
++        freeTrampolineBuffer(m_trampoline);
++    }]=])
++        string(FIND "${x64_src}" "${x64_alloc_orig}" pos_x64_alloc)
++        if(pos_x64_alloc EQUAL -1)
++            message(FATAL_ERROR "PolyHook x64Detour.cpp new uint8_t[] layout changed: ${x64_cpp}")
++        endif()
++        string(REPLACE "${x64_alloc_orig}" "${x64_alloc_new}" x64_src "${x64_src}")
++
++        set(x64_trans_orig [=[        auto opt_translation_address = generateTranslationRoutine(instruction, resume_address);
++        if (!opt_translation_address) {
++            return false;
++        }]=])
++        set(x64_trans_new [=[        auto opt_translation_address = generateTranslationRoutine(instruction, resume_address);
++        if (!opt_translation_address) {
++            freeTrampolineBuffer(m_trampoline);
++            m_trampoline = 0;
++            return false;
++        }]=])
++        string(FIND "${x64_src}" "${x64_trans_orig}" pos_x64_trans)
++        if(pos_x64_trans EQUAL -1)
++            message(FATAL_ERROR "PolyHook x64Detour.cpp translation error path changed: ${x64_cpp}")
++        endif()
++        string(REPLACE "${x64_trans_orig}" "${x64_trans_new}" x64_src "${x64_src}")
++
++        set(x64_rwx_orig [=[    MemoryProtector prot(m_trampoline, m_trampolineSz, ProtFlag::R | ProtFlag::W | ProtFlag::X, *this, false);]=])
++        set(x64_rwx_new [=[    // Dedicated trampoline page is already PAGE_READWRITE; lock down to PAGE_EXECUTE_READ (W^X) after writes finish.]=])
++        string(FIND "${x64_src}" "${x64_rwx_orig}" pos_x64_rwx)
++        if(pos_x64_rwx EQUAL -1)
++            message(FATAL_ERROR "PolyHook x64Detour.cpp MemoryProtector RWX line changed: ${x64_cpp}")
++        endif()
++        string(REPLACE "${x64_rwx_orig}" "${x64_rwx_new}" x64_src "${x64_src}")
++
++        set(x64_fin_orig [=[    outJmpTable = relocateTrampoline(prologue, jmpTblStart, delta, makeJmpFn, instsNeedingReloc, instsNeedingEntry);
++
++    return true;]=])
++        set(x64_fin_new [=[    outJmpTable = relocateTrampoline(prologue, jmpTblStart, delta, makeJmpFn, instsNeedingReloc, instsNeedingEntry);
++
++    if (!finalizeTrampolineBuffer(m_trampoline, m_trampolineSz)) {
++        Log::log("Failed to protect isolated trampoline page as PAGE_EXECUTE_READ", ErrorLevel::SEV);
++        freeTrampolineBuffer(m_trampoline);
++        m_trampoline = 0;
++        return false;
++    }
++
++    return true;]=])
++        string(FIND "${x64_src}" "${x64_fin_orig}" pos_x64_fin)
++        if(pos_x64_fin EQUAL -1)
++            message(FATAL_ERROR "PolyHook x64Detour.cpp relocateTrampoline tail changed: ${x64_cpp}")
++        endif()
++        string(REPLACE "${x64_fin_orig}" "${x64_fin_new}" x64_src "${x64_src}")
++        file(WRITE "${x64_cpp}" "${x64_src}")
++        message(STATUS "Patched PolyHook x64Detour.cpp to use isolated VirtualAlloc + PAGE_EXECUTE_READ (W^X)")
++    endif()
++
++    # 4. Patch sources/x86Detour.cpp for allocator/deallocator symmetry with ADetour::unHook
++    set(x86_cpp "${source_directory}/sources/x86Detour.cpp")
++    file(READ "${x86_cpp}" x86_src)
++
++    string(FIND "${x86_src}" "allocateTrampolineBuffer" x86_patched)
++    if(x86_patched EQUAL -1)
++        set(x86_alloc_orig [=[        if (retries++ > 4) {
++            Log::log("Failed to calculate trampoline information", ErrorLevel::SEV);
++            return false;
++        }
++
++        if (m_trampoline != NULL) {
++            delete[](unsigned char*) m_trampoline;
++            neededEntryCount = (uint8_t) instsNeedingEntry.size();
++        }
++
++        // prol + jmp back to prol + N * jmpEntries
++        m_trampolineSz = (uint16_t) (prolSz + getJmpSize() + getJmpSize() * neededEntryCount);
++        m_trampoline = (uint64_t) new unsigned char[m_trampolineSz];]=])
++        set(x86_alloc_new [=[        if (retries++ > 4) {
++            Log::log("Failed to calculate trampoline information", ErrorLevel::SEV);
++            if (m_trampoline != NULL) {
++                freeTrampolineBuffer(m_trampoline);
++                m_trampoline = NULL;
++            }
++            return false;
++        }
++
++        if (m_trampoline != NULL) {
++            freeTrampolineBuffer(m_trampoline);
++            m_trampoline = NULL;
++            neededEntryCount = (uint8_t) instsNeedingEntry.size();
++        }
++
++        // prol + jmp back to prol + N * jmpEntries
++        m_trampolineSz = (uint16_t) (prolSz + getJmpSize() + getJmpSize() * neededEntryCount);
++        m_trampoline = allocateTrampolineBuffer(m_trampolineSz);
++        if (m_trampoline == 0) {
++            return false;
++        }]=])
++        string(FIND "${x86_src}" "${x86_alloc_orig}" pos_x86_alloc)
++        if(pos_x86_alloc EQUAL -1)
++            message(FATAL_ERROR "PolyHook x86Detour.cpp allocation loop changed: ${x86_cpp}")
++        endif()
++        string(REPLACE "${x86_alloc_orig}" "${x86_alloc_new}" x86_src "${x86_src}")
++
++        set(x86_rwx_orig [=[    MemoryProtector prot(m_trampoline, m_trampolineSz, ProtFlag::R | ProtFlag::W | ProtFlag::X, *this, false);]=])
++        set(x86_rwx_new [=[    // Dedicated trampoline page is already PAGE_READWRITE; lock down to PAGE_EXECUTE_READ (W^X) after writes finish.]=])
++        string(FIND "${x86_src}" "${x86_rwx_orig}" pos_x86_rwx)
++        if(pos_x86_rwx EQUAL -1)
++            message(FATAL_ERROR "PolyHook x86Detour.cpp MemoryProtector RWX line changed: ${x86_cpp}")
++        endif()
++        string(REPLACE "${x86_rwx_orig}" "${x86_rwx_new}" x86_src "${x86_src}")
++
++        set(x86_fin_orig [=[    trampolineOut = relocateTrampoline(prologue, jmpTblStart, delta, makeJmpFn, instsNeedingReloc, instsNeedingEntry);
++    return true;]=])
++        set(x86_fin_new [=[    trampolineOut = relocateTrampoline(prologue, jmpTblStart, delta, makeJmpFn, instsNeedingReloc, instsNeedingEntry);
++    if (!finalizeTrampolineBuffer(m_trampoline, m_trampolineSz)) {
++        freeTrampolineBuffer(m_trampoline);
++        m_trampoline = 0;
++        return false;
++    }
++    return true;]=])
++        string(FIND "${x86_src}" "${x86_fin_orig}" pos_x86_fin)
++        if(pos_x86_fin EQUAL -1)
++            message(FATAL_ERROR "PolyHook x86Detour.cpp relocateTrampoline tail changed: ${x86_cpp}")
++        endif()
++        string(REPLACE "${x86_fin_orig}" "${x86_fin_new}" x86_src "${x86_src}")
++        file(WRITE "${x86_cpp}" "${x86_src}")
++        message(STATUS "Patched PolyHook x86Detour.cpp to use isolated VirtualAlloc + PAGE_EXECUTE_READ (W^X)")
++    endif()
++endfunction()

@@ -131,6 +131,8 @@ local cfg = {
     instantBuildEnabled = false,
     freeCraftEnabled = false,
     unlockAllRecipes = false,
+    teamFreeCraftEnabled = false,
+    teamUnlockAllRecipes = false,
     -- 死亡保护（默认关闭，按需开启；仅原地修改运行时设置，不影响 Steam 成就）
     keepInventoryOnDeath = false,
     noDeathDurabilityPenalty = false,
@@ -772,6 +774,807 @@ local function restoreGameModeSettingsEntry(entry)
     end
 end
 
+-- 房主↔客机双向纯内存状态同步模块（v2 协议，见 ADR-0001）：
+-- 借用 UE4 原生服务端权威复制字段 APlayerState::Score（全游戏与 UI 蓝图均未使用且不写入存档），
+-- 用 IEEE-754 float32 精确整数（< 2^24）划分互不重叠的三段编码：
+--   1. 房主信标段 0xA00000..0xAFFFFF（仅写入当前房主 PlayerState::Score）：
+--      编码 2-bit 全队开关 + 10-bit 房主身份指纹 hostTag + 8-bit 校验和；
+--   2. 客机确认槽段 0xB00000..0xBFFFFF（由当前房主权威写入每位在线客机 PlayerState::Score）：
+--      编码 2-bit 该客机已应用个人偏好 + 3-bit 确认序号 ackedSeq + 10-bit 当前房主 hostTag + 5-bit 校验和；
+--   3. 客机偏好 RPC 段 0xC00000..0xCFFFFF（经 ServerUpdateConnectionGroupIndex 整型参数上行）：
+--      编码 2-bit 期望个人偏好 + 3-bit 期望序号 prefSeq + 10-bit 目标房主 hostTag + 5-bit 校验和。
+-- 历史旧版候选魔数（7104000..7104015）无客机确认槽，本轮客机严格拒绝识别为支持个人免费制作。
+local HostCraftSync = {
+    LEGACY_MAGIC_BASE = 7104000.0,
+    LEGACY_MAGIC_MAX = 7104015.0,
+    HOST_BEACON_BASE = 10485760.0, -- 0xA00000
+    HOST_BEACON_MAX = 11534335.0,  -- 0xAFFFFF
+    CLIENT_ACK_BASE = 11534336.0,  -- 0xB00000
+    CLIENT_ACK_MAX = 12582911.0,   -- 0xBFFFFF
+    CLIENT_RPC_BASE = 12582912.0,  -- 0xC00000
+    CLIENT_RPC_MAX = 13631487.0,   -- 0xCFFFFF
+    BIT_FREE_CRAFT = 1,
+    BIT_UNLOCK_ALL = 2,
+    CLIENT_RETRY_INTERVAL = 1.8,
+    lastWrittenPs = nil,
+    lastWrittenClientPs = {}, -- key=客机 PlayerState 地址 -> ps 对象（用于离图还原与离房清理）
+    lastHostTag = nil,
+    activeRoomKey = nil,
+    clientSyncRoomKey = nil,
+    clientDesiredSeq = 0,
+    clientLastDesiredFree = false,
+    clientLastDesiredUnlock = false,
+    clientDirtyFree = false,
+    clientDirtyUnlock = false,
+    lastSentClientKey = nil,
+    lastSentClientClock = 0,
+    remoteClientPrefs = {},   -- key=远端客机 PlayerState 地址 -> { freeCraft = bool, unlockAll = bool, seq = int }
+    craftOverrideStack = {},  -- 房主端按实际发起玩家临时切换 GameModeSettings 的重入栈
+}
+
+function HostCraftSync.unwrapObject(val)
+    if val == nil then return nil end
+    local okValid, hasIsValid = pcall(function() return type(val.IsValid) == "function" end)
+    if okValid and hasIsValid then return val end
+    local okGet, inner = pcall(function()
+        if type(val.get) == "function" then return val:get() end
+        if type(val.Get) == "function" then return val:Get() end
+        return nil
+    end)
+    if okGet and inner ~= nil then return inner end
+    return val
+end
+
+function HostCraftSync.arrayCount(list)
+    if type(list) == "table" then return #list end
+    if list == nil then return nil end
+    local ok, count = pcall(function()
+        if type(list.GetArrayNum) == "function" then return list:GetArrayNum() end
+        return #list
+    end)
+    if ok and type(count) == "number" and count >= 0 and count % 1 == 0 then return count end
+    return nil
+end
+
+function HostCraftSync.computeHostTag(ps)
+    if not safeValid(ps) then return nil end
+    local idKey = ""
+    pcall(function() idKey = guidToKey(ps.PlayerGuid) end)
+    if idKey == "" then
+        pcall(function() idKey = guidToKey(ps:GetPlayerGuid()) end)
+    end
+    if idKey == "" then
+        pcall(function()
+            local pid = tonumber(ps.PlayerId)
+            if pid and pid > 0 then idKey = "pid:" .. tostring(math.floor(pid)) end
+        end)
+    end
+    if idKey == "" then
+        pcall(function()
+            local pn = ueStringToLua(ps:GetPlayerName())
+            if pn ~= "" then idKey = "name:" .. pn:lower() end
+        end)
+    end
+    if idKey == "" then return nil end
+    local h = 2166136261 % 1021
+    for i = 1, #idKey do
+        h = (h * 131 + string.byte(idKey, i)) % 1021
+    end
+    return h + 1 -- 严格落在 [1..1021]（10-bit 非零稳定指纹）
+end
+
+function HostCraftSync.encodeHostBeacon(hostTag, teamMask)
+    if type(hostTag) ~= "number" or hostTag < 1 or hostTag > 1023 then return nil end
+    local mask = math.floor(tonumber(teamMask) or 0) % 4
+    local tag = math.floor(hostTag)
+    local csum = (tag * 37 + mask * 73 + 167) % 256
+    return HostCraftSync.HOST_BEACON_BASE + csum * 4096 + tag * 4 + mask
+end
+
+function HostCraftSync.decodeHostBeacon(score)
+    if type(score) ~= "number" then return nil end
+    if score < HostCraftSync.HOST_BEACON_BASE - 0.25 or score > HostCraftSync.HOST_BEACON_MAX + 0.25 then
+        return nil
+    end
+    local payload = math.floor(score - HostCraftSync.HOST_BEACON_BASE + 0.5)
+    if math.abs((HostCraftSync.HOST_BEACON_BASE + payload) - score) > 0.25 then return nil end
+    local mask = payload % 4
+    local tag = math.floor(payload / 4) % 1024
+    local csum = math.floor(payload / 4096)
+    if tag < 1 or tag > 1023 then return nil end
+    if csum ~= ((tag * 37 + mask * 73 + 167) % 256) then return nil end
+    return {
+        hostTag = tag,
+        teamMask = mask,
+        teamFree = (mask % 2) == 1,
+        teamUnlock = (math.floor(mask / 2) % 2) == 1,
+    }
+end
+
+function HostCraftSync.encodeClientAck(hostTag, personalMask, ackedSeq)
+    if type(hostTag) ~= "number" or hostTag < 1 or hostTag > 1023 then return nil end
+    local mask = math.floor(tonumber(personalMask) or 0) % 4
+    local seq = math.floor(tonumber(ackedSeq) or 0) % 8
+    local tag = math.floor(hostTag)
+    local csum = (tag * 29 + mask * 13 + seq * 7 + 19) % 32
+    return HostCraftSync.CLIENT_ACK_BASE + csum * 32768 + tag * 32 + seq * 4 + mask
+end
+
+function HostCraftSync.decodeClientAck(score)
+    if type(score) ~= "number" then return nil end
+    if score < HostCraftSync.CLIENT_ACK_BASE - 0.25 or score > HostCraftSync.CLIENT_ACK_MAX + 0.25 then
+        return nil
+    end
+    local payload = math.floor(score - HostCraftSync.CLIENT_ACK_BASE + 0.5)
+    if math.abs((HostCraftSync.CLIENT_ACK_BASE + payload) - score) > 0.25 then return nil end
+    local mask = payload % 4
+    local seq = math.floor(payload / 4) % 8
+    local tag = math.floor(payload / 32) % 1024
+    local csum = math.floor(payload / 32768)
+    if tag < 1 or tag > 1023 then return nil end
+    if csum ~= ((tag * 29 + mask * 13 + seq * 7 + 19) % 32) then return nil end
+    return {
+        hostTag = tag,
+        personalMask = mask,
+        ackedFree = (mask % 2) == 1,
+        ackedUnlock = (math.floor(mask / 2) % 2) == 1,
+        ackedSeq = seq,
+    }
+end
+
+function HostCraftSync.encodeClientPrefRpc(hostTag, personalMask, prefSeq)
+    if type(hostTag) ~= "number" or hostTag < 1 or hostTag > 1023 then return nil end
+    local mask = math.floor(tonumber(personalMask) or 0) % 4
+    local seq = math.floor(tonumber(prefSeq) or 0) % 8
+    local tag = math.floor(hostTag)
+    local csum = (tag * 31 + mask * 17 + seq * 11 + 23) % 32
+    return math.floor(HostCraftSync.CLIENT_RPC_BASE) + csum * 32768 + tag * 32 + seq * 4 + mask
+end
+
+function HostCraftSync.decodeClientPrefRpc(connId)
+    if type(connId) ~= "number" then return nil end
+    if connId < HostCraftSync.CLIENT_RPC_BASE - 0.25 or connId > HostCraftSync.CLIENT_RPC_MAX + 0.25 then
+        return nil
+    end
+    local payload = math.floor(connId - HostCraftSync.CLIENT_RPC_BASE + 0.5)
+    if math.abs((HostCraftSync.CLIENT_RPC_BASE + payload) - connId) > 0.25 then return nil end
+    local mask = payload % 4
+    local seq = math.floor(payload / 4) % 8
+    local tag = math.floor(payload / 32) % 1024
+    local csum = math.floor(payload / 32768)
+    if tag < 1 or tag > 1023 then return nil end
+    if csum ~= ((tag * 31 + mask * 17 + seq * 11 + 23) % 32) then return nil end
+    return {
+        hostTag = tag,
+        personalMask = mask,
+        freeCraft = (mask % 2) == 1,
+        unlockAll = (math.floor(mask / 2) % 2) == 1,
+        prefSeq = seq,
+    }
+end
+
+function HostCraftSync.isManagedScore(score)
+    if type(score) ~= "number" then return false end
+    if score >= HostCraftSync.LEGACY_MAGIC_BASE - 0.25 and score <= HostCraftSync.LEGACY_MAGIC_MAX + 0.25 then
+        return true
+    end
+    if HostCraftSync.decodeHostBeacon(score) ~= nil then return true end
+    if HostCraftSync.decodeClientAck(score) ~= nil then return true end
+    return false
+end
+
+function HostCraftSync.resetClientSyncState()
+    HostCraftSync.clientSyncRoomKey = nil
+    HostCraftSync.clientDesiredSeq = 0
+    HostCraftSync.clientLastDesiredFree = false
+    HostCraftSync.clientLastDesiredUnlock = false
+    HostCraftSync.clientDirtyFree = false
+    HostCraftSync.clientDirtyUnlock = false
+    HostCraftSync.lastSentClientKey = nil
+    HostCraftSync.lastSentClientClock = 0
+end
+
+function HostCraftSync.isActivePlayerState(ps)
+    if not safeValid(ps) then return false end
+    local okSkip, skip = pcall(function()
+        if ps.bIsInactive == true or ps.bIsInactive == 1 then return true end
+        if ps.bOnlySpectator == true or ps.bOnlySpectator == 1 then return true end
+        if ps.bIsABot == true or ps.bIsABot == 1 then return true end
+        return false
+    end)
+    return not (okSkip and skip)
+end
+
+function HostCraftSync.isLocalController(pc)
+    if not safeValid(pc) then return false end
+    -- UE4SS 4.x 中 UFunction 为可调用 userdata（type ~= "function"），严禁用 type(...) == "function" 过滤
+    local ok1, res1 = pcall(function() return pc:IsLocalPlayerController() end)
+    if ok1 and res1 ~= nil then
+        return res1 == true or res1 == 1
+    end
+    local ok2, res2 = pcall(function() return pc:IsLocalController() end)
+    if ok2 and res2 ~= nil then
+        return res2 == true or res2 == 1
+    end
+    local hasCheck = false
+    pcall(function() hasCheck = (pc.IsLocalPlayerController ~= nil) or (pc.IsLocalController ~= nil) end)
+    return not hasCheck
+end
+
+function HostCraftSync.collectGameStatePlayerStates(gs)
+    local states = {}
+    if not safeValid(gs) then return states end
+    local seen = {}
+    local function addRaw(rawPs)
+        local ps = HostCraftSync.unwrapObject(rawPs)
+        if not safeValid(ps) then return end
+        local okAddr, addr = pcall(function() return ps:GetAddress() end)
+        if not (okAddr and addr and addr ~= 0) then return end
+        if seen[addr] then return end
+        seen[addr] = true
+        table.insert(states, { ps = ps, addr = addr })
+    end
+    pcall(function()
+        local arr = gs.PlayerArray
+        local count = HostCraftSync.arrayCount(arr)
+        if type(count) == "number" then
+            for i = 1, count do addRaw(arr[i]) end
+        end
+    end)
+    pcall(function()
+        local party = gs.PartyComponent
+        local members = safeValid(party) and party.PartyMembers or nil
+        local count = HostCraftSync.arrayCount(members)
+        if type(count) == "number" then
+            for i = 1, count do
+                local pawn = HostCraftSync.unwrapObject(members[i])
+                if safeValid(pawn) then addRaw(pawn.PlayerState) end
+            end
+        end
+    end)
+    return states
+end
+
+function HostCraftSync.isPlayerStateInList(ps, list)
+    if not safeValid(ps) then return false end
+    if #list == 0 then return true end
+    local okAddr, addr = pcall(function() return ps:GetAddress() end)
+    if not (okAddr and addr and addr ~= 0) then return false end
+    for _, item in ipairs(list) do
+        if item.addr == addr then return true end
+    end
+    return false
+end
+
+function HostCraftSync.readPlayerStateFromController(pc)
+    if not HostCraftSync.isLocalController(pc) then return nil end
+    local ps = nil
+    pcall(function() ps = HostCraftSync.unwrapObject(pc.PlayerState) end)
+    if HostCraftSync.isActivePlayerState(ps) then return ps end
+    pcall(function()
+        local pawn = HostCraftSync.unwrapObject(pc.Pawn)
+        if safeValid(pawn) then ps = HostCraftSync.unwrapObject(pawn.PlayerState) end
+    end)
+    if HostCraftSync.isActivePlayerState(ps) then return ps end
+    return nil
+end
+
+function HostCraftSync.getWorldContext(gs, pcIn)
+    local worldObj = nil
+    pcall(function()
+        if UEHelpers.GetGameViewportClient then
+            local vp = UEHelpers.GetGameViewportClient()
+            if safeValid(vp) then
+                local w = vp:GetWorld()
+                if safeValid(w) then worldObj = w end
+            end
+        end
+    end)
+    if safeValid(worldObj) then return worldObj end
+    pcall(function()
+        if safeValid(gs) then
+            local w = gs:GetWorld()
+            if safeValid(w) then worldObj = w end
+        end
+    end)
+    if safeValid(worldObj) then return worldObj end
+    pcall(function()
+        if safeValid(pcIn) then
+            local w = pcIn:GetWorld()
+            if safeValid(w) then worldObj = w end
+        end
+    end)
+    if safeValid(worldObj) then return worldObj end
+    return safeValid(gs) and gs or nil
+end
+
+function HostCraftSync.clearMagicScore(ps)
+    if not safeValid(ps) then return end
+    pcall(function()
+        local cur = tonumber(ps.Score)
+        if HostCraftSync.isManagedScore(cur) then
+            ps.Score = 0.0
+            pcall(function() ps:ForceNetUpdate() end)
+        end
+    end)
+end
+
+-- 严格解析本机玩家的活跃 PlayerState：优先原生 GetLocalSurvivalPlayerState / GetLocalSurvivalPlayerController，
+-- 次选已验证为本机控制器的 pcIn，身份未就绪时返回 nil 等待，严禁回退到 PlayerArray[1] 或旧缓存。
+function HostCraftSync.resolveHostPlayerState(gs, pcIn, gsStates)
+    local states = gsStates or HostCraftSync.collectGameStatePlayerStates(gs)
+    local statics = getSurvivalStatics()
+    if safeValid(statics) then
+        local worldCtx = HostCraftSync.getWorldContext(gs, pcIn)
+        if safeValid(worldCtx) then
+            local localPs = nil
+            pcall(function()
+                localPs = HostCraftSync.unwrapObject(statics:GetLocalSurvivalPlayerState(worldCtx))
+            end)
+            if HostCraftSync.isActivePlayerState(localPs) and HostCraftSync.isPlayerStateInList(localPs, states) then
+                return localPs
+            end
+            local localPc = nil
+            pcall(function()
+                localPc = HostCraftSync.unwrapObject(statics:GetLocalSurvivalPlayerController(worldCtx))
+            end)
+            local pcPs = HostCraftSync.readPlayerStateFromController(localPc)
+            if pcPs and HostCraftSync.isPlayerStateInList(pcPs, states) then
+                return pcPs
+            end
+        end
+    end
+    if safeValid(pcIn) then
+        local ps = HostCraftSync.readPlayerStateFromController(pcIn)
+        if ps and HostCraftSync.isPlayerStateInList(ps, states) then
+            return ps
+        end
+        return nil
+    end
+    local pc = UEHelpers.GetPlayerController()
+    local ps = HostCraftSync.readPlayerStateFromController(pc)
+    if ps and HostCraftSync.isPlayerStateInList(ps, states) then
+        return ps
+    end
+    return nil
+end
+
+function HostCraftSync.resolveLocalPlayerController(gs, pcIn)
+    local statics = getSurvivalStatics()
+    if safeValid(statics) then
+        local worldCtx = HostCraftSync.getWorldContext(gs, pcIn)
+        if safeValid(worldCtx) then
+            local lpc = nil
+            pcall(function()
+                lpc = HostCraftSync.unwrapObject(statics:GetLocalSurvivalPlayerController(worldCtx))
+            end)
+            if HostCraftSync.isLocalController(lpc) then
+                local ps = HostCraftSync.readPlayerStateFromController(lpc)
+                if ps and HostCraftSync.isPlayerStateInList(ps, HostCraftSync.collectGameStatePlayerStates(gs)) then
+                    return lpc
+                end
+            end
+        end
+    end
+    if HostCraftSync.isLocalController(pcIn) then
+        return pcIn
+    end
+    if not safeValid(pcIn) then
+        local pc = UEHelpers.GetPlayerController()
+        if HostCraftSync.isLocalController(pc) then
+            return pc
+        end
+    end
+    return nil
+end
+
+function HostCraftSync.resolveInitiatorPlayerState(obj)
+    local cur = HostCraftSync.unwrapObject(obj)
+    if not safeValid(cur) then return nil end
+    local function tryActor(actor)
+        if not safeValid(actor) then return nil end
+        local ps = nil
+        pcall(function() ps = HostCraftSync.unwrapObject(actor.PlayerState) end)
+        if HostCraftSync.isActivePlayerState(ps) then return ps end
+        pcall(function() ps = HostCraftSync.unwrapObject(actor.LastValidPlayerState) end)
+        if HostCraftSync.isActivePlayerState(ps) then return ps end
+        local pawn = nil
+        pcall(function() pawn = HostCraftSync.unwrapObject(actor.Pawn) end)
+        if safeValid(pawn) then
+            pcall(function() ps = HostCraftSync.unwrapObject(pawn.PlayerState) end)
+            if HostCraftSync.isActivePlayerState(ps) then return ps end
+            pcall(function() ps = HostCraftSync.unwrapObject(pawn.LastValidPlayerState) end)
+            if HostCraftSync.isActivePlayerState(ps) then return ps end
+        end
+        local ctrl = nil
+        pcall(function()
+            ctrl = HostCraftSync.unwrapObject(actor:GetController())
+        end)
+        if safeValid(ctrl) then
+            pcall(function() ps = HostCraftSync.unwrapObject(ctrl.PlayerState) end)
+            if HostCraftSync.isActivePlayerState(ps) then return ps end
+        end
+        return nil
+    end
+
+    local direct = tryActor(cur)
+    if direct then return direct end
+    local owner = nil
+    pcall(function() owner = HostCraftSync.unwrapObject(cur:GetOwner()) end)
+    local fromOwner = tryActor(owner)
+    if fromOwner then return fromOwner end
+    local outer = nil
+    pcall(function() outer = HostCraftSync.unwrapObject(cur:GetOuter()) end)
+    return tryActor(outer)
+end
+
+function HostCraftSync.writeClientAckScore(ps, psAddr, hostTag, pref)
+    if not safeValid(ps) or not hostTag then return false end
+    local pMask = 0
+    local pSeq = 0
+    if pref then
+        pMask = (pref.freeCraft and HostCraftSync.BIT_FREE_CRAFT or 0)
+            + (pref.unlockAll and HostCraftSync.BIT_UNLOCK_ALL or 0)
+        pSeq = math.floor(tonumber(pref.seq) or 0) % 8
+    end
+    local targetAck = HostCraftSync.encodeClientAck(hostTag, pMask, pSeq)
+    if not targetAck then return false end
+    local written = false
+    pcall(function()
+        local cur = tonumber(ps.Score)
+        if cur == nil or math.abs(cur - targetAck) > 0.25 then
+            ps.Score = targetAck
+            pcall(function() ps:ForceNetUpdate() end)
+        end
+        if psAddr then
+            HostCraftSync.lastWrittenClientPs[psAddr] = ps
+        end
+        written = true
+    end)
+    return written
+end
+
+function HostCraftSync.publish(gs, teamFreeCraftOn, teamUnlockAllOn, pcIn)
+    local states = HostCraftSync.collectGameStatePlayerStates(gs)
+    local ps = HostCraftSync.resolveHostPlayerState(gs, pcIn, states)
+    if not safeValid(ps) then return false end
+    local okAddr, psAddr = pcall(function() return ps:GetAddress() end)
+    if not (okAddr and psAddr and psAddr ~= 0) then return false end
+    local hostTag = HostCraftSync.computeHostTag(ps)
+    if not hostTag then return false end
+
+    local roomKey = nil
+    if safeValid(gs) then
+        pcall(function() roomKey = gs:GetAddress() end)
+    end
+    if roomKey ~= nil and HostCraftSync.activeRoomKey ~= nil and HostCraftSync.activeRoomKey ~= roomKey then
+        HostCraftSync.remoteClientPrefs = {}
+        HostCraftSync.lastWrittenClientPs = {}
+    end
+    HostCraftSync.activeRoomKey = roomKey
+    HostCraftSync.lastHostTag = hostTag
+
+    if safeValid(HostCraftSync.lastWrittenPs) then
+        local okPrev, prevAddr = pcall(function() return HostCraftSync.lastWrittenPs:GetAddress() end)
+        if okPrev and prevAddr ~= psAddr then
+            HostCraftSync.clearMagicScore(HostCraftSync.lastWrittenPs)
+        end
+    end
+
+    local activeAddrs = {}
+    for _, item in ipairs(states) do
+        if HostCraftSync.isActivePlayerState(item.ps) then
+            activeAddrs[item.addr] = true
+        end
+    end
+    for prefAddr, _ in pairs(HostCraftSync.remoteClientPrefs) do
+        if not activeAddrs[prefAddr] or prefAddr == psAddr then
+            HostCraftSync.remoteClientPrefs[prefAddr] = nil
+        end
+    end
+    for trackedAddr, trackedPs in pairs(HostCraftSync.lastWrittenClientPs) do
+        if not activeAddrs[trackedAddr] or trackedAddr == psAddr then
+            HostCraftSync.clearMagicScore(trackedPs)
+            HostCraftSync.lastWrittenClientPs[trackedAddr] = nil
+        end
+    end
+
+    local mask = (teamFreeCraftOn and HostCraftSync.BIT_FREE_CRAFT or 0)
+        + (teamUnlockAllOn and HostCraftSync.BIT_UNLOCK_ALL or 0)
+    local targetScore = HostCraftSync.encodeHostBeacon(hostTag, mask)
+    if not targetScore then return false end
+    local published = false
+    pcall(function()
+        local cur = tonumber(ps.Score)
+        if cur == nil or math.abs(cur - targetScore) > 0.25 then
+            ps.Score = targetScore
+            pcall(function() ps:ForceNetUpdate() end)
+        end
+        HostCraftSync.lastWrittenPs = ps
+        published = true
+    end)
+    if not published then return false end
+
+    -- 房主权威为每位在线客机的 PlayerState::Score 写入专属确认槽（绑定 hostTag 与已应用个人偏好），
+    -- 既证明本房间由当前兼容房主权威托管，又向客机回传个人开关确认状态并自动覆写任何旧版残留值。
+    for _, item in ipairs(states) do
+        if item.addr ~= psAddr and activeAddrs[item.addr] then
+            HostCraftSync.writeClientAckScore(item.ps, item.addr, hostTag, HostCraftSync.remoteClientPrefs[item.addr])
+        end
+        if item.addr ~= psAddr and not activeAddrs[item.addr] then
+            HostCraftSync.clearMagicScore(item.ps)
+        end
+    end
+    return true
+end
+
+function HostCraftSync.onPlayerLeave(gsObj, psObj)
+    local gs = safeValid(gsObj) and gsObj or cachedGameState
+    local isHost = false
+    if safeValid(gs) then
+        pcall(function() isHost = (gs:HasAuthority() == true) end)
+    end
+    if not isHost then return end
+
+    local ps = HostCraftSync.unwrapObject(psObj)
+    if not safeValid(ps) then return end
+    local okAddr, psAddr = pcall(function() return ps:GetAddress() end)
+    if okAddr and psAddr and psAddr ~= 0 then
+        HostCraftSync.remoteClientPrefs[psAddr] = nil
+        HostCraftSync.lastWrittenClientPs[psAddr] = nil
+    end
+    HostCraftSync.clearMagicScore(ps)
+end
+
+function HostCraftSync.restore()
+    local ps = HostCraftSync.lastWrittenPs
+    local clientPsMap = HostCraftSync.lastWrittenClientPs
+    HostCraftSync.lastWrittenPs = nil
+    HostCraftSync.lastWrittenClientPs = {}
+    HostCraftSync.lastHostTag = nil
+    HostCraftSync.activeRoomKey = nil
+    HostCraftSync.remoteClientPrefs = {}
+    HostCraftSync.craftOverrideStack = {}
+    HostCraftSync.resetClientSyncState()
+    HostCraftSync.clearMagicScore(ps)
+    for _, cps in pairs(clientPsMap) do
+        HostCraftSync.clearMagicScore(cps)
+    end
+end
+
+-- 客机侧双向强验当前权威房主：
+--   1. 本机活跃 PlayerState::Score 必须带有由当前服务端权威下发的 v2 客机确认槽（0xB00000，含 hostTag 与已应用个人偏好）；
+--   2. 非本机活跃玩家中必须存在唯一一枚 v2 房主信标（0xA00000），其 hostTag 同时匹配该玩家自身身份指纹与本机确认槽的 hostTag。
+-- 仅队友残留旧值、上一轮旧候选码（7104000..7104015）或无法核对来源时一律保守失败关闭，绝不点亮或上报。
+function HostCraftSync.readFromGameState(gs, pcIn)
+    if not safeValid(gs) then
+        return false, false, false, false, false, 0, nil
+    end
+    local states = HostCraftSync.collectGameStatePlayerStates(gs)
+    local localPs = HostCraftSync.resolveHostPlayerState(gs, pcIn, states)
+    if not HostCraftSync.isActivePlayerState(localPs) then
+        return false, false, false, false, false, 0, nil
+    end
+    local okLocalAddr, localAddr = pcall(function() return localPs:GetAddress() end)
+    if not (okLocalAddr and localAddr and localAddr ~= 0) then
+        return false, false, false, false, false, 0, nil
+    end
+
+    local localScore = nil
+    pcall(function() localScore = tonumber(localPs.Score) end)
+    local localAck = HostCraftSync.decodeClientAck(localScore)
+    if not localAck then
+        return false, false, false, false, false, 0, nil
+    end
+
+    local matchedBeacon = nil
+    local matchedCount = 0
+    for _, item in ipairs(states) do
+        if item.addr ~= localAddr and HostCraftSync.isActivePlayerState(item.ps) then
+            local s = nil
+            pcall(function() s = tonumber(item.ps.Score) end)
+            local beacon = HostCraftSync.decodeHostBeacon(s)
+            if beacon then
+                local itemTag = HostCraftSync.computeHostTag(item.ps)
+                if itemTag ~= nil and itemTag == beacon.hostTag and beacon.hostTag == localAck.hostTag then
+                    matchedCount = matchedCount + 1
+                    matchedBeacon = beacon
+                end
+            end
+        end
+    end
+
+    if matchedCount ~= 1 or not matchedBeacon then
+        return false, false, false, false, false, 0, nil
+    end
+
+    return true,
+        matchedBeacon.teamFree,
+        matchedBeacon.teamUnlock,
+        localAck.ackedFree,
+        localAck.ackedUnlock,
+        localAck.ackedSeq,
+        localAck.hostTag
+end
+
+-- 客机向已确认的兼容房主上报本机个人免费制作/解锁配方偏好（带 hostTag 与 3-bit 序号；仅在待同步时按需发送与退避重试，零原版/旧版发包）。
+function HostCraftSync.syncClientPrefToHost(gs, pcIn, hostTag, localFree, localUnlock, prefSeq)
+    if not safeValid(gs) or not hostTag then return false end
+    local targetPc = HostCraftSync.resolveLocalPlayerController(gs, pcIn)
+    if not safeValid(targetPc) then return false end
+
+    local mask = (localFree and HostCraftSync.BIT_FREE_CRAFT or 0)
+        + (localUnlock and HostCraftSync.BIT_UNLOCK_ALL or 0)
+    local seq = math.floor(tonumber(prefSeq) or 0) % 8
+    local rpcCode = HostCraftSync.encodeClientPrefRpc(hostTag, mask, seq)
+    if not rpcCode then return false end
+
+    local gsAddr = 0
+    local pcAddr = 0
+    pcall(function() gsAddr = gs:GetAddress() or 0 end)
+    pcall(function() pcAddr = targetPc:GetAddress() or 0 end)
+    local syncKey = tostring(gsAddr) .. ":" .. tostring(pcAddr) .. ":" .. tostring(rpcCode)
+    local now = os.clock()
+    if HostCraftSync.lastSentClientKey == syncKey
+        and (now - (HostCraftSync.lastSentClientClock or 0)) < HostCraftSync.CLIENT_RETRY_INTERVAL then
+        return true
+    end
+
+    -- UE4SS 4.x 中 Server RPC 为可调用 UFunction userdata，必须直接 pcall 调用而非判断 type == "function"
+    local okSent = pcall(function()
+        targetPc:ServerUpdateConnectionGroupIndex(rpcCode, 0)
+    end)
+    if okSent then
+        HostCraftSync.lastSentClientKey = syncKey
+        HostCraftSync.lastSentClientClock = now
+        return true
+    end
+    return false
+end
+
+-- 兼容房主接收客机 v2 个人制作偏好信号：核验 hostTag 后按客机 PlayerState 地址隔离记录，并立即回写该客机确认槽与强制网络同步。
+function HostCraftSync.onServerReceiveClientPref(pcObj, connId)
+    local rpc = HostCraftSync.decodeClientPrefRpc(connId)
+    if not rpc then return end
+
+    local gs = cachedGameState
+    local isHost = false
+    if safeValid(gs) then
+        pcall(function() isHost = (gs:HasAuthority() == true) end)
+    end
+    if not isHost and safeValid(pcObj) then
+        pcall(function() isHost = (pcObj:HasAuthority() == true) end)
+    end
+    if not isHost then return end
+
+    local ps = HostCraftSync.resolveInitiatorPlayerState(pcObj)
+    if not HostCraftSync.isActivePlayerState(ps) then return end
+    local okAddr, psAddr = pcall(function() return ps:GetAddress() end)
+    if not (okAddr and psAddr and psAddr ~= 0) then return end
+
+    local hostPs = HostCraftSync.lastWrittenPs
+    if not safeValid(hostPs) and safeValid(gs) then
+        hostPs = HostCraftSync.resolveHostPlayerState(gs, nil)
+    end
+    local hostAddr = nil
+    if safeValid(hostPs) then
+        pcall(function() hostAddr = hostPs:GetAddress() end)
+    end
+    local hostTag = HostCraftSync.lastHostTag
+    if not hostTag and safeValid(hostPs) then
+        hostTag = HostCraftSync.computeHostTag(hostPs)
+    end
+    if not hostTag or not hostAddr or psAddr == hostAddr then return end
+    if rpc.hostTag ~= hostTag then return end
+
+    local pref = {
+        freeCraft = rpc.freeCraft,
+        unlockAll = rpc.unlockAll,
+        seq = rpc.prefSeq,
+    }
+    HostCraftSync.remoteClientPrefs[psAddr] = pref
+    HostCraftSync.writeClientAckScore(ps, psAddr, hostTag, pref)
+end
+
+-- 兼容房主在制作/修理/强化 Server RPC 入口按实际发起玩家动态切换 GameModeSettings，执行完毕立刻还原。
+function HostCraftSync.beginServerCraftOverride(initiatorObj)
+    local frame = { active = false }
+    table.insert(HostCraftSync.craftOverrideStack, frame)
+
+    local gs = cachedGameState
+    if not safeValid(gs) then return end
+    local isHost = false
+    pcall(function() isHost = (gs:HasAuthority() == true) end)
+    if not isHost then return end
+
+    local gms = nil
+    pcall(function()
+        local sm = gs.SurvivalModeManagerComponent
+        if safeValid(sm) then gms = sm.GameModeSettings end
+    end)
+    if not safeValid(gms) then return end
+
+    local key, base = ensureGameModeBaseline(gms)
+    if not (key and base) then return end
+
+    local initPs = HostCraftSync.resolveInitiatorPlayerState(initiatorObj)
+    local initAddr = nil
+    if safeValid(initPs) then
+        local okInitAddr, addrVal = pcall(function() return initPs:GetAddress() end)
+        if okInitAddr and addrVal and addrVal ~= 0 then
+            initAddr = addrVal
+        end
+    end
+
+    local hostPs = nil
+    if safeValid(HostCraftSync.lastWrittenPs) then
+        hostPs = HostCraftSync.lastWrittenPs
+    end
+    if not safeValid(hostPs) then
+        hostPs = HostCraftSync.resolveHostPlayerState(gs, nil)
+    end
+    local hostAddr = nil
+    if safeValid(hostPs) then
+        pcall(function() hostAddr = hostPs:GetAddress() end)
+    end
+
+    -- 发起者无法解析时保守失败关闭至全队规则，严禁将房主个人开关泄漏给未知调用者
+    local allowFree = (cfg.teamFreeCraftEnabled == true)
+    local allowUnlock = (cfg.teamUnlockAllRecipes == true)
+    local isHostInitiator = (initAddr ~= nil and hostAddr ~= nil and initAddr == hostAddr)
+    if isHostInitiator then
+        allowFree = allowFree or (cfg.freeCraftEnabled == true)
+        allowUnlock = allowUnlock or (cfg.unlockAllRecipes == true)
+    end
+    if (not isHostInitiator) and initAddr ~= nil then
+        local pref = HostCraftSync.remoteClientPrefs[initAddr]
+        if pref then
+            allowFree = allowFree or (pref.freeCraft == true)
+            allowUnlock = allowUnlock or (pref.unlockAll == true)
+        end
+    end
+
+    local prevReq = true
+    local prevUnlock = false
+    pcall(function()
+        prevReq = (gms.bRecipesRequireIngredients ~= false)
+        prevUnlock = (gms.bUnlockAllRecipes == true)
+    end)
+    frame.active = true
+    frame.gms = gms
+    frame.prevReq = prevReq
+    frame.prevUnlock = prevUnlock
+
+    local targetReq = base.requireIngredients
+    if allowFree then targetReq = false end
+    local targetUnlock = base.unlockAll
+    if allowUnlock then targetUnlock = true end
+    pcall(function()
+        if gms.bRecipesRequireIngredients ~= targetReq then
+            gms.bRecipesRequireIngredients = targetReq
+        end
+        if gms.bUnlockAllRecipes ~= targetUnlock then
+            gms.bUnlockAllRecipes = targetUnlock
+        end
+    end)
+end
+
+function HostCraftSync.endServerCraftOverride()
+    local n = #HostCraftSync.craftOverrideStack
+    if n == 0 then return end
+    local frame = HostCraftSync.craftOverrideStack[n]
+    HostCraftSync.craftOverrideStack[n] = nil
+    if not (frame and frame.active and safeValid(frame.gms)) then return end
+    pcall(function()
+        if frame.gms.bRecipesRequireIngredients ~= frame.prevReq then
+            frame.gms.bRecipesRequireIngredients = frame.prevReq
+        end
+        if frame.gms.bUnlockAllRecipes ~= frame.prevUnlock then
+            frame.gms.bUnlockAllRecipes = frame.prevUnlock
+        end
+    end)
+end
+
 --- 还原全部（或除 keepKey 外其余全部）已改写的 USurvivalGameModeSettings 句柄，防止离图/切难度跨存档串味。
 -- 注意：此函数只还原 UE 对象字段并移出活跃句柄表，绝不清空常驻 CDO 原版基准表 cdoGameModeBaselines。
 local function restoreAllModifiedGameModeSettings(keepKey)
@@ -785,17 +1588,21 @@ local function restoreAllModifiedGameModeSettings(keepKey)
     for _, k in ipairs(toRemove) do
         activeModifiedGameModeHandles[k] = nil
     end
+    if keepKey == nil then
+        HostCraftSync.restore()
+    end
 end
 
 --- 原地覆写运行时游戏模式设置（伤害倍率、无材料建造/制作、死亡背包保留与免除死亡耐久惩罚）。
 -- 设计约束（见 ADR-0001）：
 --   1. 只直接修改活跃 USurvivalGameModeSettings 字段，绝不调用 SwapToCustom / SetGameMode / UpdateCustomSettings，100% 保留 Steam 成就；
 --   2. 常驻蓝图 CDO 原版基准在进程内永不清空并写入会话快照，彻底杜绝跨读档与热重载复利叠乘；
---   3. 严格遵守房主权威：战斗伤害倍率、无材料秒建与死亡保护仅房主写入，客机端仅同步免费制作与解锁配方以点亮本地工作台按钮。
+--   3. 战斗伤害倍率、无材料秒建与死亡保护严格归房主权威（客机严禁覆写）；免费制作与解锁配方拆分「房主全队开关」与「个人开关」：
+--      房主通过自身 APlayerState::Score 广播全队开关；兼容客机收到有效房主同步码后自动跟随全队开关，也可在全队关闭时独立开启本机开关并上报兼容房主按发起玩家裁决；原版房主保持原版规则。
 -- @param isHost 当前端是否具备房主权威。
 -- @param gsIn   调用方已缓存并校验有效的 SurvivalGameState，避免重复 FindFirstOf 扫描。
--- @return livePlayerDmg, liveEnemyDmg, basePlayerDmg, baseEnemyDmg, diffName, liveKeepInv, liveNoDurPenalty
-local function applyGameModeSettings(isHost, gsIn)
+-- @return livePlayerDmg, liveEnemyDmg, basePlayerDmg, baseEnemyDmg, diffName, liveKeepInv, liveNoDurPenalty, liveFreeCraft, liveUnlockAll, hostCraftSynced, hostFreeCraft, hostUnlockAll, clientFreeConfirmed, clientUnlockConfirmed, clientFreePending, clientUnlockPending
+local function applyGameModeSettings(isHost, gsIn, pcIn)
     local livePlayerDmg = 1.0
     local liveEnemyDmg = 1.0
     local basePlayerDmg = 1.0
@@ -803,8 +1610,95 @@ local function applyGameModeSettings(isHost, gsIn)
     local diffName = "未知"
     local liveKeepInv = false
     local liveNoDurPenalty = false
+    local liveFreeCraft = false
+    local liveUnlockAll = false
+    local hostCraftSynced = false
+    local hostFreeCraft = false
+    local hostUnlockAll = false
+    local clientFreeConfirmed = false
+    local clientUnlockConfirmed = false
+    local clientFreePending = false
+    local clientUnlockPending = false
     local appliedAny = false
     local activeKey = nil
+
+    -- 优先通过当前 SurvivalGameState 的模式管理器获取正在生效的设置实例（复用调用方缓存对象，零 GObjects 扫描）
+    local gs = gsIn
+    if not safeValid(gs) then
+        local okGs, foundGs = pcall(FindFirstOf, "SurvivalGameState")
+        if okGs and safeValid(foundGs) then gs = foundGs end
+    end
+
+    local wantFreeCraft = false
+    local wantUnlockAll = false
+    if isHost then
+        hostFreeCraft = (cfg.teamFreeCraftEnabled == true)
+        hostUnlockAll = (cfg.teamUnlockAllRecipes == true)
+        wantFreeCraft = hostFreeCraft or (cfg.freeCraftEnabled == true)
+        wantUnlockAll = hostUnlockAll or (cfg.unlockAllRecipes == true)
+        hostCraftSynced = HostCraftSync.publish(gs, hostFreeCraft, hostUnlockAll, pcIn)
+    end
+    if not isHost then
+        local ackedFree, ackedUnlock, ackedSeq, syncedHostTag
+        hostCraftSynced, hostFreeCraft, hostUnlockAll, ackedFree, ackedUnlock, ackedSeq, syncedHostTag =
+            HostCraftSync.readFromGameState(gs, pcIn)
+        if not hostCraftSynced then
+            HostCraftSync.resetClientSyncState()
+        end
+        if hostCraftSynced then
+            local localFree = (cfg.freeCraftEnabled == true)
+            local localUnlock = (cfg.unlockAllRecipes == true)
+            local gsAddr = 0
+            pcall(function() gsAddr = gs:GetAddress() or 0 end)
+            local roomSyncKey = tostring(gsAddr) .. ":" .. tostring(syncedHostTag)
+
+            if HostCraftSync.clientSyncRoomKey ~= roomSyncKey then
+                HostCraftSync.clientSyncRoomKey = roomSyncKey
+                HostCraftSync.lastSentClientKey = nil
+                HostCraftSync.lastSentClientClock = 0
+                HostCraftSync.clientLastDesiredFree = localFree
+                HostCraftSync.clientLastDesiredUnlock = localUnlock
+                local needInitialSync = (localFree ~= ackedFree) or (localUnlock ~= ackedUnlock)
+                HostCraftSync.clientDesiredSeq = needInitialSync and ((ackedSeq % 7) + 1) or ackedSeq
+                HostCraftSync.clientDirtyFree = (localFree ~= ackedFree)
+                HostCraftSync.clientDirtyUnlock = (localUnlock ~= ackedUnlock)
+            end
+
+            local changedFree = (localFree ~= HostCraftSync.clientLastDesiredFree)
+            local changedUnlock = (localUnlock ~= HostCraftSync.clientLastDesiredUnlock)
+            if changedFree or changedUnlock then
+                HostCraftSync.clientLastDesiredFree = localFree
+                HostCraftSync.clientLastDesiredUnlock = localUnlock
+                HostCraftSync.clientDesiredSeq = (HostCraftSync.clientDesiredSeq % 7) + 1
+                if changedFree then HostCraftSync.clientDirtyFree = true end
+                if changedUnlock then HostCraftSync.clientDirtyUnlock = true end
+                HostCraftSync.lastSentClientKey = nil
+            end
+
+            if localFree ~= ackedFree then HostCraftSync.clientDirtyFree = true end
+            if localUnlock ~= ackedUnlock then HostCraftSync.clientDirtyUnlock = true end
+
+            if ackedSeq == HostCraftSync.clientDesiredSeq then
+                if ackedFree == localFree then HostCraftSync.clientDirtyFree = false end
+                if ackedUnlock == localUnlock then HostCraftSync.clientDirtyUnlock = false end
+            end
+
+            clientFreeConfirmed = ackedFree
+            clientUnlockConfirmed = ackedUnlock
+            clientFreePending = HostCraftSync.clientDirtyFree or (localFree ~= ackedFree)
+            clientUnlockPending = HostCraftSync.clientDirtyUnlock or (localUnlock ~= ackedUnlock)
+
+            -- 把「已勾选」与「房主已应用」严格分离：未获当前房主确认前不提前点亮客机个人制作
+            wantFreeCraft = hostFreeCraft or (localFree and ackedFree and not clientFreePending)
+            wantUnlockAll = hostUnlockAll or (localUnlock and ackedUnlock and not clientUnlockPending)
+
+            if clientFreePending or clientUnlockPending then
+                HostCraftSync.syncClientPrefToHost(
+                    gs, pcIn, syncedHostTag, localFree, localUnlock, HostCraftSync.clientDesiredSeq
+                )
+            end
+        end
+    end
 
     local function applyToSettings(gms)
         if not safeValid(gms) then return end
@@ -869,14 +1763,14 @@ local function applyGameModeSettings(isHost, gsIn)
             end)
         end
 
-        -- 2. 制作与配方本地 UI 标志（免费制作与解锁配方需房主与客机各自勾选以点亮工作台按钮，关闭即无损还原原设定）
+        -- 2. 制作与配方标志（房主端写入房主自身有效状态并在制作 RPC 按发起玩家动态切换；兼容客机端按「房主全队或本机个人」点亮工作台/背包按钮，原版房主或离图无损还原）
         handle.touchedClientFields = true
         local targetReqIngr = base.requireIngredients
-        if cfg.freeCraftEnabled then
+        if wantFreeCraft then
             targetReqIngr = false
         end
         local targetUnlock = base.unlockAll
-        if cfg.unlockAllRecipes then
+        if wantUnlockAll then
             targetUnlock = true
         end
         if gms.bRecipesRequireIngredients ~= targetReqIngr then
@@ -892,6 +1786,8 @@ local function applyGameModeSettings(isHost, gsIn)
         baseEnemyDmg = base.enemy
         pcall(function() liveKeepInv = (gms.DeathBehavior == 1) end)
         pcall(function() liveNoDurPenalty = ((gms.ItemDurabilityPenaltyOnDeathPercentage or 0.0) <= 0.0001) end)
+        pcall(function() liveFreeCraft = (gms.bRecipesRequireIngredients == false) end)
+        pcall(function() liveUnlockAll = (gms.bUnlockAllRecipes == true) end)
         appliedAny = true
 
         local d = gms.GameDifficulty
@@ -901,12 +1797,6 @@ local function applyGameModeSettings(isHost, gsIn)
         else diffName = "自定义" end
     end
 
-    -- 优先通过当前 SurvivalGameState 的模式管理器获取正在生效的设置实例（复用调用方缓存对象，零 GObjects 扫描）
-    local gs = gsIn
-    if not safeValid(gs) then
-        local okGs, foundGs = pcall(FindFirstOf, "SurvivalGameState")
-        if okGs and safeValid(foundGs) then gs = foundGs end
-    end
     if safeValid(gs) then
         pcall(function()
             local sm = gs.SurvivalModeManagerComponent
@@ -934,7 +1824,7 @@ local function applyGameModeSettings(isHost, gsIn)
         restoreAllModifiedGameModeSettings(activeKey)
     end
 
-    return livePlayerDmg, liveEnemyDmg, basePlayerDmg, baseEnemyDmg, diffName, liveKeepInv, liveNoDurPenalty
+    return livePlayerDmg, liveEnemyDmg, basePlayerDmg, baseEnemyDmg, diffName, liveKeepInv, liveNoDurPenalty, liveFreeCraft, liveUnlockAll, hostCraftSynced, hostFreeCraft, hostUnlockAll, clientFreeConfirmed, clientUnlockConfirmed, clientFreePending, clientUnlockPending
 end
 
 -- ============================================================
@@ -1579,17 +2469,81 @@ local function registerLootAndAntiExploitHooks()
         "/Script/Maine.InventoryComponent:ServerSwapItemSlots",
         "/Script/Maine.InventoryComponent:ServerSwapItemSlotsBetweenInventories",
         "/Script/Maine.InventoryComponent:ServerMergeItemStacks",
-        "/Script/Maine.InventoryComponent:ServerCraftRecipe",
-        "/Script/Maine.InventoryComponent:ServerCraftRecipeForInventory",
-        "/Script/Maine.InventoryComponent:ServerCraftRecipeDataForInventory",
         "/Script/Maine.InventoryComponent:ServerCreateAndAddItem",
-        "/Script/Maine.SurvivalPlayerController:ServerCraftRecipeAtBuilding",
-        "/Script/Maine.SurvivalPlayerController:ServerCraftRecipeDataAtBuilding",
         "/Script/Maine.EquipmentComponent:ServerUnequipItem",
         "/Script/Maine.EquipmentComponent:ServerUnequipItemSlot",
     }) do
         hookNonHarvestDepth(nonHarvestRpc)
     end
+
+    -- 制作类 Server RPC：同时维护防刷深度（1 倍产出）与兼容房主端按发起玩家裁决个人/全队免费制作与解锁配方
+    local function hookCraftAndNonHarvestRpc(funcPath)
+        pcall(function()
+            RegisterHook(funcPath, function(selfParam)
+                inNonHarvestAddDepth = inNonHarvestAddDepth + 1
+                local selfObj = nil
+                if selfParam then pcall(function() selfObj = selfParam:get() end) end
+                HostCraftSync.beginServerCraftOverride(selfObj)
+            end, function()
+                HostCraftSync.endServerCraftOverride()
+                inNonHarvestAddDepth = math.max(0, inNonHarvestAddDepth - 1)
+            end)
+        end)
+    end
+
+    for _, craftRpc in ipairs({
+        "/Script/Maine.InventoryComponent:ServerCraftRecipe",
+        "/Script/Maine.InventoryComponent:ServerCraftRecipeForInventory",
+        "/Script/Maine.InventoryComponent:ServerCraftRecipeDataForInventory",
+        "/Script/Maine.SurvivalPlayerController:ServerCraftRecipeAtBuilding",
+        "/Script/Maine.SurvivalPlayerController:ServerCraftRecipeDataAtBuilding",
+    }) do
+        hookCraftAndNonHarvestRpc(craftRpc)
+    end
+
+    -- 修理与武器防具强化 Server RPC：同样按发起玩家隔离裁决个人/全队免费制作
+    local function hookRepairOrEnhanceRpc(funcPath)
+        pcall(function()
+            RegisterHook(funcPath, function(selfParam)
+                local selfObj = nil
+                if selfParam then pcall(function() selfObj = selfParam:get() end) end
+                HostCraftSync.beginServerCraftOverride(selfObj)
+            end, function()
+                HostCraftSync.endServerCraftOverride()
+            end)
+        end)
+    end
+
+    for _, upgradeRpc in ipairs({
+        "/Script/Maine.SurvivalPlayerCharacter:ServerRepairItem",
+        "/Script/Maine.SurvivalPlayerController:ServerEnhanceItem",
+        "/Script/Maine.SurvivalPlayerController:ServerEnhanceItemBonus",
+        "/Script/Maine.SurvivalPlayerController:ServerEnhanceLegendaryItem",
+    }) do
+        hookRepairOrEnhanceRpc(upgradeRpc)
+    end
+
+    -- 兼容房主接收客机个人免费制作/解锁配方偏好（使用纯整型 ConnectionId 魔数承载 v2 协议，零指针/零存档副作用）
+    pcall(function()
+        RegisterHook("/Script/Maine.SurvivalPlayerController:ServerUpdateConnectionGroupIndex", function(selfParam, connIdParam)
+            local pcObj = nil
+            local connId = nil
+            if selfParam then pcall(function() pcObj = selfParam:get() end) end
+            if connIdParam then pcall(function() connId = tonumber(connIdParam:get()) end) end
+            HostCraftSync.onServerReceiveClientPref(pcObj, connId)
+        end)
+    end)
+
+    -- 联机玩家实际离房时立即清理其已登记个人偏好与同步魔数（同房死亡重生不触发离房）
+    pcall(function()
+        RegisterHook("/Script/Maine.SurvivalGameState:MulticastNotifyPlayerLeave", function(selfParam, psParam)
+            local gsObj = nil
+            local psObj = nil
+            if selfParam then pcall(function() gsObj = selfParam:get() end) end
+            if psParam then pcall(function() psObj = psParam:get() end) end
+            HostCraftSync.onPlayerLeave(gsObj, psObj)
+        end)
+    end)
 end
 
 --- 统计背包内指定 RowName 的当前总堆叠数量（单物品 O(N) 轻量计数）。
@@ -2865,38 +3819,630 @@ local function isUnloadedLodInventoryEmpty(lod)
     return empty
 end
 
---- 将指定掉落背包安全瞬移到目标坐标，清除物理残留速度并触发联机坐标同步。
--- 先尝试 K2_TeleportTo（UE4 内置防卡墙微调），若被狭小洞穴几何体拒绝则降级为 K2_SetActorLocation(bSweep=false, bTeleport=true)。
-local function teleportLootBagSafely(bag, destPos)
-    if not safeValid(bag) then return false end
+-- 背包落点安全校验模块（收纳为单一局部表避免触碰 Lua 5.3 主块 200 local 上限；显式拆开“地面落差上限”与“传送微调容差”，见 ADR-0002）
+local BagRecovery = {
+    MAX_GROUND_DROP_UE = 120.0,         -- 候选点/实际落点下方允许的最大地面落差（防悬崖/深渊，绝不作传送容差）
+    MAX_GROUND_STEP_UP_UE = 60.0,       -- 允许候选地面高于玩家脚底的最大台阶高度（防落到天花板/二楼）
+    BAG_REST_Z_OFFSET_UE = 15.0,        -- 背包贴合已确认实体地面时的轻抬余量（约 0.15 cm）
+    BAG_CLEARANCE_PAD_UE = 6.0,         -- 动态碰撞净空在背包底部之上的额外防穿模余量
+    MAX_BAG_CLEARANCE_Z_UE = 60.0,      -- 动态背包碰撞净空上限（避免受非阻挡交互体积误抬过高）
+    MAX_TELEPORT_DRIFT_XY_UE = 35.0,    -- K2_TeleportTo 水平微调允许上限（远小于 95 UE，杜绝滑到身后）
+    MAX_TELEPORT_DRIFT_Z_UE = 40.0,     -- K2_TeleportTo 垂直微调允许上限（兼容石块平台等轻微凹凸表面）
+    MAX_PICKUP_REACH_XY_UE = 220.0,     -- 玩家就地按 E 拾取的水平可达上限（约 2.20 cm）
+    MAX_PICKUP_FLOOR_DELTA_Z_UE = 75.0, -- 背包实际落点与玩家脚底的最大高度差（防错层）
+    MIN_BAG_SEPARATION_XY_UE = 40.0,    -- 多背包防重叠最小水平间距（多包回退绝不落到同一点）
+    ROLLBACK_CONFIRM_EPS_UE = 15.0,     -- 复核失败回滚原位后的读回确认误差上限
+    UNMOVED_EPS_UE = 5.0,               -- 判定背包未曾发生位移的阈值
+    TRACE_ZERO_COLOR = { R = 0.0, G = 0.0, B = 0.0, A = 0.0 },
+    cachedKismetSysLib = nil,
+}
 
-    -- 清除可能存在的下落/翻滚物理速度，防止悬崖或水下找回的背包落地后弹飞
+function BagRecovery.getKismetSystemLib()
+    if safeValid(BagRecovery.cachedKismetSysLib) then return BagRecovery.cachedKismetSysLib end
+    local ok, obj = pcall(function()
+        if UEHelpers.GetKismetSystemLibrary then return UEHelpers.GetKismetSystemLibrary() end
+        return StaticFindObject("/Script/Engine.Default__KismetSystemLibrary")
+    end)
+    if ok and safeValid(obj) then BagRecovery.cachedKismetSysLib = obj; return obj end
+    return nil
+end
+
+function BagRecovery.isBitTrue(val)
+    return val == true or val == 1
+end
+
+function BagRecovery.readVector3(v)
+    if not v then return nil end
+    local ok, x, y, z = pcall(function() return v.X, v.Y, v.Z end)
+    if not (ok and type(x) == "number" and type(y) == "number" and type(z) == "number") then
+        return nil
+    end
+    return { X = x, Y = y, Z = z }
+end
+
+function BagRecovery.distXY(a, b)
+    local dx = a.X - b.X
+    local dy = a.Y - b.Y
+    return math.sqrt(dx * dx + dy * dy)
+end
+
+function BagRecovery.dist3D(a, b)
+    local dx = a.X - b.X
+    local dy = a.Y - b.Y
+    local dz = a.Z - b.Z
+    return math.sqrt(dx * dx + dy * dy + dz * dz)
+end
+
+function BagRecovery.isTooCloseToOccupied(x, y, occupiedSpots, minSep)
+    local pt = { X = x, Y = y }
+    for _, spot in ipairs(occupiedSpots) do
+        if BagRecovery.distXY(pt, spot) < minSep then return true end
+    end
+    return false
+end
+
+function BagRecovery.extractHitPoint(hit)
+    if not hit then return nil end
+    local pt = nil
+    pcall(function() pt = BagRecovery.readVector3(hit.ImpactPoint) end)
+    if pt then return pt end
+    pcall(function() pt = BagRecovery.readVector3(hit.Location) end)
+    return pt
+end
+
+--- 判断射线是否真正起点穿透（规避 UE4SS GetNonTrivialLocal 对 FHitResult 位域漏掩码缺陷，见 ADR-0002）。
+-- FHitResult 中 bBlockingHit(bit 0) 与 bStartPenetrating(bit 1) 共用字节 0x005D，UE4SS 输出 Lua 表时未按 field_mask 掩码，
+-- 导致正常命中地面时 hit.bStartPenetrating 恒为 true；此处仅依据非位域数值字段 PenetrationDepth / Time / Distance 判定。
+function BagRecovery.isHitStartPenetrating(hit)
+    if not hit then return false end
+    local penDepth = nil
+    local hitTime = nil
+    local hitDist = nil
     pcall(function()
-        local root = bag.RootComponent
-        if safeValid(root) then
-            pcall(function() root:SetPhysicsLinearVelocity({ X = 0, Y = 0, Z = 0 }, false, FName("None")) end)
-            pcall(function() root:SetPhysicsAngularVelocityInDegrees({ X = 0, Y = 0, Z = 0 }, false, FName("None")) end)
+        if type(hit.PenetrationDepth) == "number" then penDepth = hit.PenetrationDepth end
+        if type(hit.Time) == "number" then hitTime = hit.Time end
+        if type(hit.Distance) == "number" then hitDist = hit.Distance end
+    end)
+    if penDepth ~= nil and penDepth > 0.001 then
+        return true
+    end
+    if hitTime ~= nil and hitDist ~= nil then
+        return hitTime <= 0.0001 and hitDist <= 0.001
+    end
+    if hitTime ~= nil then
+        return hitTime <= 0.0001
+    end
+    if hitDist ~= nil then
+        return hitDist <= 0.001
+    end
+    return false
+end
+
+--- 读取背包当前世界空间 Up 单位向量（优先原生 GetActorUpVector，读不到时按 UE4 左手 Z-Up FRotator 约定推算）。
+function BagRecovery.resolveActorUpVector(bag, origRot)
+    local upVec = nil
+    pcall(function()
+        if safeValid(bag) then
+            upVec = BagRecovery.readVector3(bag:GetActorUpVector())
+        end
+    end)
+    if upVec then
+        local len = math.sqrt(upVec.X * upVec.X + upVec.Y * upVec.Y + upVec.Z * upVec.Z)
+        if len > 0.5 then
+            return { X = upVec.X / len, Y = upVec.Y / len, Z = upVec.Z / len }
+        end
+    end
+    local rot = origRot or { Pitch = 0, Yaw = 0, Roll = 0 }
+    local p = math.rad(tonumber(rot.Pitch) or 0)
+    local y = math.rad(tonumber(rot.Yaw) or 0)
+    local r = math.rad(tonumber(rot.Roll) or 0)
+    local sp, cp = math.sin(p), math.cos(p)
+    local sy, cy = math.sin(y), math.cos(y)
+    local sr, cr = math.sin(r), math.cos(r)
+    return {
+        X = -cr * sp * cy - sr * sy,
+        Y = -cr * sp * sy + sr * cy,
+        Z = cr * cp,
+    }
+end
+
+--- 动态计算掉落背包的安全离地净空（同时给出原姿态净空与扶正姿态净空，见 ADR-0002）。
+-- 传送优先保留背包原旋转 origRot，使落位姿态与当前 GetActorBounds(true) 测得的底部净空严格一致；
+-- 若原旋转在狭窄位置被 K2_TeleportTo 拒绝，再按沿局部 Up 轴反投影计算的扶正净空回退尝试摆正落位。
+-- @return currentPoseClearanceZ, uprightClearanceZ, boundsMaxClearanceZ
+function BagRecovery.resolveBagClearanceZ(bag, origPos, origRot)
+    local fallback = BagRecovery.BAG_REST_Z_OFFSET_UE
+    if not (safeValid(bag) and origPos) then return fallback, fallback, fallback end
+    local origin = {}
+    local extent = {}
+    local okBounds = pcall(function()
+        bag:GetActorBounds(true, origin, extent, false)
+    end)
+    if not okBounds then return fallback, fallback, fallback end
+    local oVec = BagRecovery.readVector3(origin)
+    local eVec = BagRecovery.readVector3(extent)
+    if not (oVec and eVec) then return fallback, fallback, fallback end
+    local maxExtent = math.max(eVec.X, eVec.Y, eVec.Z)
+    if maxExtent <= 0.5 then return fallback, fallback, fallback end
+
+    local function clampClearance(pivotAboveBottom)
+        if pivotAboveBottom < -5.0 or pivotAboveBottom > 200.0 then
+            return fallback
+        end
+        local needed = pivotAboveBottom + BagRecovery.BAG_CLEARANCE_PAD_UE
+        return math.max(fallback, math.min(BagRecovery.MAX_BAG_CLEARANCE_Z_UE, needed))
+    end
+
+    local dx = oVec.X - origPos.X
+    local dy = oVec.Y - origPos.Y
+    local dz = oVec.Z - origPos.Z
+
+    -- 1. 与当前原旋转 origRot 严格匹配的世界底部净空（优先使用）
+    local currentPoseClear = clampClearance(eVec.Z - dz)
+
+    -- 2. 沿当前世界 Up 轴反投影，求摆正为 {0,0,0} 时的目标姿态净空（对任意 3D 旋转恒 >= hZ，0°/90°/180°/270° 严格精确）
+    local up = BagRecovery.resolveActorUpVector(bag, origRot)
+    local localCenterZ = up.X * dx + up.Y * dy + up.Z * dz
+    local projExtentZ = math.abs(up.X) * eVec.X + math.abs(up.Y) * eVec.Y + math.abs(up.Z) * eVec.Z
+    local uprightClear = clampClearance(projExtentZ - localCenterZ)
+
+    -- 3. 轴无关保守上限净空（兼容子组件相对根节点旋转或缺失旋转信息时的回退）
+    local maxOffset = math.max(math.abs(dx), math.abs(dy), math.abs(dz))
+    local boundsMaxClear = math.max(uprightClear, clampClearance(maxExtent + maxOffset))
+
+    return currentPoseClear, uprightClear, boundsMaxClear
+end
+
+--- 为单个已通过墙体/地面校验的候选落点生成姿态一致的分层传送尝试序列：
+-- 1) 优先保留 origRot 搭配 currentPoseClear，确保净空与落位姿态严格一致；
+-- 2) 仅当 K2_TeleportTo 拒放时，再尝试以扶正姿态 {0,0,0} 搭配目标姿态净空 uprightClear / boundsMaxClear 回退；
+-- 全程禁用 bSweep=false 硬放，并保留完整碰撞检查、读回复核与失败回滚。
+function BagRecovery.buildAttemptPlan(currentPoseClear, uprightClear, boundsMaxClear, origRot)
+    local rotKeep = origRot or { Pitch = 0, Yaw = 0, Roll = 0 }
+    local uprightRot = { Pitch = 0, Yaw = 0, Roll = 0 }
+    local attempts = {}
+    local function addAttempt(liftZ, rot, tag)
+        local z = math.max(BagRecovery.BAG_REST_Z_OFFSET_UE, math.min(BagRecovery.MAX_BAG_CLEARANCE_Z_UE, liftZ))
+        for _, prev in ipairs(attempts) do
+            if prev.tag == tag and math.abs(prev.clearanceZ - z) < 2.0 then return end
+        end
+        table.insert(attempts, { clearanceZ = z, rot = rot, tag = tag })
+    end
+
+    local tilted = math.abs(tonumber(rotKeep.Pitch) or 0) > 2.0 or math.abs(tonumber(rotKeep.Roll) or 0) > 2.0
+    addAttempt(currentPoseClear, rotKeep, tilted and "orig" or "upright")
+
+    if tilted then
+        addAttempt(uprightClear, uprightRot, "upright")
+    end
+    if boundsMaxClear and boundsMaxClear > uprightClear + 2.0 then
+        addAttempt(boundsMaxClear, uprightRot, "upright")
+    end
+    if not tilted and boundsMaxClear and boundsMaxClear > currentPoseClear + 2.0 then
+        addAttempt(boundsMaxClear, uprightRot, "upright")
+    end
+    return attempts
+end
+
+--- 执行 UE4 Visibility 通道单射线检测；返回 (wasHit, hitOut, traceExecuted)。
+function BagRecovery.lineTraceSingle(worldCtx, startPos, endPos, actorsToIgnore)
+    local ksl = BagRecovery.getKismetSystemLib()
+    if not (ksl and safeValid(worldCtx)) then return false, nil, false end
+    local hitOut = {}
+    local ok, wasHit = pcall(function()
+        return ksl:LineTraceSingle(
+            worldCtx,
+            startPos,
+            endPos,
+            0, -- ETraceTypeQuery::TraceTypeQuery1 (Visibility)
+            false,
+            actorsToIgnore or {},
+            0, -- EDrawDebugTrace::None
+            hitOut,
+            true,
+            BagRecovery.TRACE_ZERO_COLOR,
+            BagRecovery.TRACE_ZERO_COLOR,
+            0.0
+        )
+    end)
+    if not ok then return false, nil, false end
+    return (wasHit == true), hitOut, true
+end
+
+--- 校验目标玩家是否切实站在实体地面上，并提取真实脚底高度与朝向基向量。
+-- 仅当 CharacterMovement 确认处于着地行走态时才采用有效 CurrentFloor；
+-- 读不到 CurrentFloor 时使用真实 CapsuleComponent 半高配合向下地面探测，绝不用固定数值猜测脚底。
+function BagRecovery.resolveGroundedPlayerPose(pawn)
+    if not safeValid(pawn) then return nil end
+
+    local pLoc = nil
+    pcall(function() pLoc = BagRecovery.readVector3(pawn:K2_GetActorLocation()) end)
+    if not pLoc then return nil end
+
+    local capsuleHalfH = nil
+    pcall(function()
+        local cap = pawn.CapsuleComponent
+        if safeValid(cap) then
+            local h = cap:GetScaledCapsuleHalfHeight()
+            if type(h) == "number" and h > 1.0 then capsuleHalfH = h end
         end
     end)
 
-    local moved = false
-    pcall(function()
-        local okTp = bag:K2_TeleportTo(destPos, { Pitch = 0, Yaw = 0, Roll = 0 })
-        if okTp == true then
-            moved = true
-        end
-    end)
-    if not moved then
+    local cm = nil
+    pcall(function() cm = pawn.CharacterMovement end)
+
+    local confirmedWalking = false
+    if safeValid(cm) then
+        local airborneOrWater = false
         pcall(function()
-            local hitOut = {}
-            bag:K2_SetActorLocation(destPos, false, hitOut, true)
-            moved = true
+            if cm.IsFalling and cm:IsFalling() == true then airborneOrWater = true end
+            if cm.IsSwimming and cm:IsSwimming() == true then airborneOrWater = true end
+            if cm.IsFlying and cm:IsFlying() == true then airborneOrWater = true end
+        end)
+        if airborneOrWater then return nil end
+
+        local okGround, onGround = pcall(function()
+            if cm.IsMovingOnGround then return cm:IsMovingOnGround() end
+            return nil
+        end)
+        if okGround and onGround == false then return nil end
+        if okGround and onGround == true then confirmedWalking = true end
+
+        if not confirmedWalking then
+            local okMode, mode = pcall(function() return cm.MovementMode end)
+            if okMode and type(mode) == "number" then
+                if mode ~= 1 and mode ~= 2 then return nil end -- 仅允许 MOVE_Walking(1) / MOVE_NavWalking(2)
+                confirmedWalking = true
+            end
+        end
+    end
+
+    local feetZ = nil
+    if confirmedWalking and safeValid(cm) then
+        pcall(function()
+            local floor = cm.CurrentFloor
+            if not floor then return end
+            if not (BagRecovery.isBitTrue(floor.bBlockingHit) and BagRecovery.isBitTrue(floor.bWalkableFloor)) then return end
+            local pt = BagRecovery.extractHitPoint(floor.HitResult)
+            if not pt then return end
+            local maxCenterToFeet = capsuleHalfH and (capsuleHalfH + 60.0) or 250.0
+            if pt.Z <= pLoc.Z and (pLoc.Z - pt.Z) <= maxCenterToFeet then
+                feetZ = pt.Z
+            end
         end)
     end
 
-    -- 通知 Grounded 联机复制层立即刷新背包坐标，保证联机队友端立刻同步到新位置
-    pcall(function() bag:ResyncReplicationTransform() end)
-    return moved
+    if not feetZ and capsuleHalfH then
+        local probeEnd = { X = pLoc.X, Y = pLoc.Y, Z = pLoc.Z - capsuleHalfH - 40.0 }
+        local hitGnd, gndHit, okTrace = BagRecovery.lineTraceSingle(pawn, pLoc, probeEnd, { pawn })
+        if okTrace and hitGnd and (not BagRecovery.isHitStartPenetrating(gndHit)) then
+            local pt = BagRecovery.extractHitPoint(gndHit)
+            if pt and pt.Z <= pLoc.Z - capsuleHalfH * 0.4 then
+                feetZ = pt.Z
+            end
+        end
+    end
+    if not feetZ then return nil end
+
+    local fwdX, fwdY = 1.0, 0.0
+    local rightX, rightY = 0.0, 1.0
+    pcall(function()
+        local f = pawn:GetActorForwardVector()
+        if f then
+            local len2d = math.sqrt((f.X or 0) * (f.X or 0) + (f.Y or 0) * (f.Y or 0))
+            if len2d > 0.001 then
+                fwdX = f.X / len2d
+                fwdY = f.Y / len2d
+                rightX = -fwdY
+                rightY = fwdX
+            end
+        end
+    end)
+
+    local waistZ = (pLoc.Z > feetZ + 15.0) and pLoc.Z or (feetZ + 45.0)
+    return {
+        X = pLoc.X,
+        Y = pLoc.Y,
+        Z = pLoc.Z,
+        feetZ = feetZ,
+        waistZ = waistZ,
+        fwdX = fwdX,
+        fwdY = fwdY,
+        rightX = rightX,
+        rightY = rightY,
+    }
+end
+
+--- 按「正前方 → 较近或侧前方 → 脚边（多槽错开）」顺序生成去重候选落点表。
+function BagRecovery.buildCandidateSpots(pose, idx, totalForPlayer)
+    local primaryFwd = 95.0
+    local primarySide = 0.0
+    if totalForPlayer > 1 then
+        local row = math.floor((idx - 1) / 5)
+        local col = (idx - 1) % 5
+        local rowCount = math.min(5, totalForPlayer - row * 5)
+        local centered = col - (rowCount - 1) * 0.5
+        primaryFwd = 95.0 + row * 55.0
+        primarySide = centered * 55.0
+    end
+
+    local rawOffsets = {
+        { primaryFwd, primarySide }, -- 1. 计划正前方（单包 95 UE / 多包扇形）
+        { 65.0, 0.0 },               -- 2. 较近或侧前方
+        { 85.0, 50.0 },
+        { 85.0, -50.0 },
+        { 55.0, 55.0 },
+        { 55.0, -55.0 },
+        { 95.0, 95.0 },
+        { 95.0, -95.0 },
+        { 45.0, 95.0 },
+        { 45.0, -95.0 },
+        { 35.0, 0.0 },               -- 3. 脚边多槽（配合 occupiedSpots 避免多包回退到同一点）
+        { 0.0, 0.0 },
+        { 0.0, 50.0 },
+        { 0.0, -50.0 },
+        { 35.0, 45.0 },
+        { 35.0, -45.0 },
+        { -45.0, 45.0 },
+        { -45.0, -45.0 },
+        { -50.0, 0.0 },
+        { 0.0, 95.0 },
+        { 0.0, -95.0 },
+    }
+
+    local spots = {}
+    for _, pair in ipairs(rawOffsets) do
+        local cx = pose.X + pose.fwdX * pair[1] + pose.rightX * pair[2]
+        local cy = pose.Y + pose.fwdY * pair[1] + pose.rightY * pair[2]
+        local dup = false
+        for _, prev in ipairs(spots) do
+            if math.abs(prev.X - cx) < 1.0 and math.abs(prev.Y - cy) < 1.0 then
+                dup = true
+                break
+            end
+        end
+        if not dup then
+            table.insert(spots, { X = cx, Y = cy })
+        end
+    end
+    return spots
+end
+
+--- 探测单个水平候选点是否不隔墙且下方 MAX_GROUND_DROP_UE 落差内存在实体地面。
+function BagRecovery.probeLandingSpot(worldCtx, pose, candX, candY, ignoreActors, clearanceZ)
+    local cand2d = { X = candX, Y = candY }
+    local candDist = BagRecovery.distXY(pose, cand2d)
+    if candDist > BagRecovery.MAX_PICKUP_REACH_XY_UE then return nil, "out_of_reach" end
+    if candDist > 8.0 then
+        local startW = { X = pose.X, Y = pose.Y, Z = pose.waistZ }
+        local endW = { X = candX, Y = candY, Z = pose.waistZ }
+        local hitWall, _, okWall = BagRecovery.lineTraceSingle(worldCtx, startW, endW, ignoreActors)
+        if not okWall then return nil, "trace_err" end
+        if hitWall then return nil, "wall" end
+    end
+
+    local gndStart = { X = candX, Y = candY, Z = pose.waistZ }
+    local gndEnd = { X = candX, Y = candY, Z = pose.feetZ - BagRecovery.MAX_GROUND_DROP_UE }
+    local hitGnd, gndHit, okGnd = BagRecovery.lineTraceSingle(worldCtx, gndStart, gndEnd, ignoreActors)
+    if not okGnd then return nil, "trace_err" end
+    if not hitGnd then return nil, "no_ground" end
+    if BagRecovery.isHitStartPenetrating(gndHit) then return nil, "penetrating" end
+
+    local pt = BagRecovery.extractHitPoint(gndHit)
+    if not pt then return nil, "no_ground" end
+    if pt.Z > pose.feetZ + BagRecovery.MAX_GROUND_STEP_UP_UE or pt.Z < pose.feetZ - BagRecovery.MAX_GROUND_DROP_UE then
+        return nil, "height_oob"
+    end
+    local liftZ = clearanceZ or BagRecovery.BAG_REST_Z_OFFSET_UE
+    return { X = candX, Y = candY, Z = pt.Z + liftZ, groundZ = pt.Z, clearanceZ = liftZ }, nil
+end
+
+--- 复核背包实际读回坐标：确认紧贴候选点、同层就地可拾取、不隔墙、下方有地面且不与已落位背包重叠。
+function BagRecovery.verifyActualLanding(worldCtx, pose, candPos, actualPos, occupiedSpots, ignoreActors)
+    if not actualPos then return false, "nil_pos" end
+    local liftZ = candPos.clearanceZ or BagRecovery.BAG_REST_Z_OFFSET_UE
+    if BagRecovery.distXY(actualPos, candPos) > BagRecovery.MAX_TELEPORT_DRIFT_XY_UE then return false, "drift_xy" end
+    if math.abs(actualPos.Z - candPos.Z) > BagRecovery.MAX_TELEPORT_DRIFT_Z_UE then return false, "drift_z" end
+
+    if BagRecovery.distXY(actualPos, pose) > BagRecovery.MAX_PICKUP_REACH_XY_UE then return false, "reach_xy" end
+    local maxFloorDeltaZ = math.max(BagRecovery.MAX_PICKUP_FLOOR_DELTA_Z_UE, liftZ + BagRecovery.MAX_GROUND_STEP_UP_UE)
+    if math.abs(actualPos.Z - pose.feetZ) > maxFloorDeltaZ then return false, "floor_delta_z" end
+    if BagRecovery.isTooCloseToOccupied(actualPos.X, actualPos.Y, occupiedSpots, 35.0) then return false, "occupied" end
+
+    if BagRecovery.distXY(actualPos, pose) > 8.0 then
+        local losStart = { X = pose.X, Y = pose.Y, Z = pose.waistZ }
+        local losEnd = { X = actualPos.X, Y = actualPos.Y, Z = math.max(pose.waistZ, actualPos.Z + 10.0) }
+        local hitWall, _, okWall = BagRecovery.lineTraceSingle(worldCtx, losStart, losEnd, ignoreActors)
+        if (not okWall) or hitWall then return false, "verify_wall" end
+    end
+
+    local gndStart = { X = actualPos.X, Y = actualPos.Y, Z = actualPos.Z + 25.0 }
+    local gndEnd = { X = actualPos.X, Y = actualPos.Y, Z = pose.feetZ - BagRecovery.MAX_GROUND_DROP_UE }
+    local hitGnd, gndHit, okGnd = BagRecovery.lineTraceSingle(worldCtx, gndStart, gndEnd, ignoreActors)
+    if not okGnd then return false, "verify_trace_err" end
+    if not hitGnd then return false, "verify_no_ground" end
+    if BagRecovery.isHitStartPenetrating(gndHit) then return false, "verify_penetrating" end
+
+    local pt = BagRecovery.extractHitPoint(gndHit)
+    if not pt then return false, "verify_no_ground" end
+    if pt.Z > pose.feetZ + BagRecovery.MAX_GROUND_STEP_UP_UE or pt.Z < pose.feetZ - BagRecovery.MAX_GROUND_DROP_UE then
+        return false, "verify_height_oob"
+    end
+    local maxHoverZ = math.max(55.0, liftZ + 30.0)
+    if actualPos.Z < pt.Z - 15.0 or actualPos.Z > pt.Z + maxHoverZ then return false, "verify_hover" end
+    return true, nil
+end
+
+--- 将指定掉落背包安全瞬移到已通过墙体/地面校验的候选落点，并进行移动后读回复核与失败回滚确认。
+-- 彻底禁用 bSweep=false 无碰撞硬放；仅使用 K2_TeleportTo，引擎返回 true 且读回坐标通过全部检查才计为成功。
+-- 若所有候选点均未通过但背包已经移动，则尝试回滚原位并读回确认；无法确认原位时返回 "failed_unconfirmed"。
+-- 严禁调用 ALootBag:ResyncReplicationTransform()：该客户端回拉方法内部直调 PostNetReceiveLocationAndRotation，
+-- 会用旧的 ReplicatedMovement.Location（未同步/刚唤醒 LOD 往往为 (0,0,0) 越界）覆写新坐标并触发送回开局手提箱。
+function BagRecovery.teleportLootBagSafely(worldCtx, pawn, bag, pose, candidates, occupiedSpots)
+    local diag = {
+        occupied = 0, out_of_reach = 0, wall = 0, no_ground = 0, penetrating = 0,
+        height_oob = 0, trace_err = 0, teleport_false = 0, verify_fail = 0, lastVerifyReason = "",
+    }
+    if not safeValid(bag) then return "failed_stayed", diag end
+
+    local origPos = nil
+    pcall(function() origPos = BagRecovery.readVector3(bag:K2_GetActorLocation()) end)
+    if not origPos then return "failed_stayed", diag end
+
+    local origRot = { Pitch = 0, Yaw = 0, Roll = 0 }
+    pcall(function()
+        if bag.K2_GetActorRotation then
+            local r = bag:K2_GetActorRotation()
+            if r and type(r.Pitch) == "number" and type(r.Yaw) == "number" and type(r.Roll) == "number" then
+                origRot = { Pitch = r.Pitch, Yaw = r.Yaw, Roll = r.Roll }
+            end
+        end
+    end)
+
+    local clearanceZ, uprightClearanceZ, boundsMaxClearanceZ = BagRecovery.resolveBagClearanceZ(bag, origPos, origRot)
+    diag.clearanceZ = clearanceZ
+    local attemptPlan = BagRecovery.buildAttemptPlan(clearanceZ, uprightClearanceZ, boundsMaxClearanceZ, origRot)
+    local clearedVel = false
+    local ignoreActors = { pawn, bag }
+    for _, cand in ipairs(candidates) do
+        local isOcc = BagRecovery.isTooCloseToOccupied(cand.X, cand.Y, occupiedSpots, BagRecovery.MIN_BAG_SEPARATION_XY_UE)
+        if isOcc then
+            diag.occupied = diag.occupied + 1
+        end
+        if not isOcc then
+            local probed, probeFail = BagRecovery.probeLandingSpot(worldCtx, pose, cand.X, cand.Y, ignoreActors, clearanceZ)
+            if not probed and probeFail and diag[probeFail] ~= nil then
+                diag[probeFail] = diag[probeFail] + 1
+            end
+            if probed then
+                if not clearedVel then
+                    clearedVel = true
+                    -- 清除可能存在的下落/翻滚物理速度，防止悬崖或水下找回的背包落地后弹飞
+                    pcall(function()
+                        local root = bag.RootComponent
+                        if safeValid(root) then
+                            pcall(function() root:SetPhysicsLinearVelocity({ X = 0, Y = 0, Z = 0 }, false, FName("None")) end)
+                            pcall(function() root:SetPhysicsAngularVelocityInDegrees({ X = 0, Y = 0, Z = 0 }, false, FName("None")) end)
+                        end
+                    end)
+                end
+
+                local candRejectedByTeleport = true
+                for _, attempt in ipairs(attemptPlan) do
+                    local attemptProbed = {
+                        X = probed.X,
+                        Y = probed.Y,
+                        Z = probed.groundZ + attempt.clearanceZ,
+                        groundZ = probed.groundZ,
+                        clearanceZ = attempt.clearanceZ,
+                    }
+                    local dest = { X = attemptProbed.X, Y = attemptProbed.Y, Z = attemptProbed.Z }
+                    local okMove, resMove = pcall(function()
+                        return bag:K2_TeleportTo(dest, attempt.rot)
+                    end)
+                    if okMove and resMove == true then
+                        candRejectedByTeleport = false
+                        local actualPos = nil
+                        pcall(function() actualPos = BagRecovery.readVector3(bag:K2_GetActorLocation()) end)
+                        local okVerify, verifyReason = BagRecovery.verifyActualLanding(worldCtx, pose, attemptProbed, actualPos, occupiedSpots, ignoreActors)
+                        if okVerify then
+                            -- 使用 UE4 标准服务端网络复制刷新，将权威新坐标推送到全队客机
+                            pcall(function() bag:FlushNetDormancy() end)
+                            pcall(function() bag:ForceNetUpdate() end)
+                            table.insert(occupiedSpots, actualPos)
+                            return "ok", diag
+                        end
+                        diag.verify_fail = diag.verify_fail + 1
+                        if verifyReason then
+                            diag.lastVerifyReason = verifyReason
+                        end
+                        break
+                    end
+                end
+                if candRejectedByTeleport then
+                    diag.teleport_false = diag.teleport_false + 1
+                end
+            end
+        end
+    end
+
+    -- 全部候选点均未通过：检查背包是否仍停留在原位；若已位移则尝试迁回原位并读回确认
+    local curPos = nil
+    pcall(function() curPos = BagRecovery.readVector3(bag:K2_GetActorLocation()) end)
+    if curPos and BagRecovery.dist3D(curPos, origPos) <= BagRecovery.UNMOVED_EPS_UE then
+        return "failed_stayed", diag
+    end
+
+    pcall(function() bag:K2_TeleportTo(origPos, origRot) end)
+    pcall(function() bag:FlushNetDormancy() end)
+    pcall(function() bag:ForceNetUpdate() end)
+
+    local restoredPos = nil
+    pcall(function() restoredPos = BagRecovery.readVector3(bag:K2_GetActorLocation()) end)
+    if restoredPos and BagRecovery.dist3D(restoredPos, origPos) <= BagRecovery.ROLLBACK_CONFIRM_EPS_UE then
+        return "failed_restored", diag
+    end
+    return "failed_unconfirmed", diag
+end
+
+--- 按实际送达、留在原位与未能确认回滚原位的计数，生成清晰无歧义的中文状态栏提示。
+function BagRecovery.formatStatusMessage(recoverAllParty, matchedBagCount, totalRecovered, offlineRecoveredToHostCount,
+                                         failedStayedCount, failedUnconfirmedCount, notGroundedBagCount,
+                                         skippedEmpty, otherPlayerBagCount)
+    if matchedBagCount == 0 then
+        if recoverAllParty and skippedEmpty > 0 then
+            return string.format("未发现非空玩家掉落背包（已自动跳过 %d 个空背包）", skippedEmpty)
+        end
+        if recoverAllParty then
+            return "当前世界未检测到任何可找回的玩家掉落背包"
+        end
+        if otherPlayerBagCount > 0 then
+            return string.format("未检测到属于你的掉落背包（另有 %d 个队友背包，可点“找回全队背包”）", otherPlayerBagCount)
+        end
+        if skippedEmpty > 0 then
+            return string.format("未发现属于你的非空掉落背包（已自动跳过 %d 个空背包）", skippedEmpty)
+        end
+        return "当前未检测到属于你的掉落背包"
+    end
+
+    local totalFailed = failedStayedCount + failedUnconfirmedCount
+    if totalRecovered == 0 then
+        if failedUnconfirmedCount > 0 and failedStayedCount > 0 then
+            return string.format("未能安全找回 %d 个掉落背包（%d 个已留在原位，另有 %d 个移动后复核未通过且未能确认回到原位）",
+                matchedBagCount, failedStayedCount, failedUnconfirmedCount)
+        end
+        if failedUnconfirmedCount > 0 then
+            return string.format("未能安全找回 %d 个掉落背包（移动后复核未通过且未能确认回到原位，请检查原位置或移步开阔平地后重试）",
+                failedUnconfirmedCount)
+        end
+        if notGroundedBagCount == matchedBagCount then
+            return string.format("未能将 %d 个掉落背包安全落到地面（目标玩家当前未站稳实体地面，请站到平地后重试）", matchedBagCount)
+        end
+        return string.format("未能将 %d 个掉落背包安全落到地面（落点受阻或下方无实体地面，请移步开阔平地后重试）", matchedBagCount)
+    end
+
+    local offlinePart = (recoverAllParty and offlineRecoveredToHostCount > 0)
+        and string.format("（其中 %d 个离线玩家背包已送至房主脚边）", offlineRecoveredToHostCount)
+        or ""
+
+    if totalFailed > 0 then
+        local prefix = recoverAllParty and "全队 " or ""
+        if failedUnconfirmedCount > 0 then
+            return string.format("已找回%s%d 个掉落背包%s，另有 %d 个未能安全落位（其中 %d 个移动后复核未通过且未能确认回到原位）",
+                prefix, totalRecovered, offlinePart, totalFailed, failedUnconfirmedCount)
+        end
+        return string.format("已找回%s%d 个掉落背包%s，另有 %d 个因落点受阻或未站稳地面未能移动（请移步开阔平地后重试）",
+            prefix, totalRecovered, offlinePart, totalFailed)
+    end
+
+    if recoverAllParty and offlineRecoveredToHostCount > 0 then
+        return string.format("已找回全队 %d 个掉落背包（其中 %d 个离线玩家背包已送至房主脚边）！",
+            totalRecovered, offlineRecoveredToHostCount)
+    end
+    if recoverAllParty then
+        return string.format("已将全队 %d 个掉落背包各自安全落到对应玩家身边地面！", totalRecovered)
+    end
+    return string.format("已将你的 %d 个掉落背包安全落到身边地面，按 E 即可拾取！", totalRecovered)
 end
 
 --- 一键找回玩家死亡掉落的非空背包（见 ADR-0002）。
@@ -3194,7 +4740,7 @@ local function recoverDroppedBackpacks(recoverAllParty)
     local statics = getSurvivalStatics()
     local targetGroups = {}      -- key=targetPawn 地址 -> { pawn=targetPawn, bags={...} }
     local targetGroupOrder = {}
-    local offlineToHostCount = 0
+    local matchedBagCount = 0
 
     for _, bag in ipairs(candidateBags) do
         pcall(function()
@@ -3225,33 +4771,33 @@ local function recoverDroppedBackpacks(recoverAllParty)
             end
 
             local targetPawn = nil
+            local isOfflineToHost = false
             if not recoverAllParty then
                 if not isMine then
                     otherPlayerBagCount = otherPlayerBagCount + 1
                     return
                 end
                 targetPawn = hostPawn
-            else
-                -- 全队找回：优先按 GUID / 名字匹配在线队友，离线玩家背包交由房主代收
-                if isMine then
+            end
+            if recoverAllParty and isMine then
+                targetPawn = hostPawn
+            end
+            if recoverAllParty and (not isMine) then
+                if ownerGuidKey ~= "" and guidToPawn[ownerGuidKey] then
+                    targetPawn = guidToPawn[ownerGuidKey]
+                end
+                if (not safeValid(targetPawn)) and statics and ownerGuidKey ~= "" and ownerGuidRaw then
+                    pcall(function()
+                        local found = statics:GetPlayerCharacterFromPlayerGuid(gs, ownerGuidRaw)
+                        if safeValid(found) then targetPawn = found end
+                    end)
+                end
+                if (not safeValid(targetPawn)) and ownerNameLow ~= "" and nameToPawn[ownerNameLow] then
+                    targetPawn = nameToPawn[ownerNameLow]
+                end
+                if not safeValid(targetPawn) then
                     targetPawn = hostPawn
-                else
-                    if ownerGuidKey ~= "" and guidToPawn[ownerGuidKey] then
-                        targetPawn = guidToPawn[ownerGuidKey]
-                    end
-                    if (not safeValid(targetPawn)) and statics and ownerGuidKey ~= "" and ownerGuidRaw then
-                        pcall(function()
-                            local found = statics:GetPlayerCharacterFromPlayerGuid(gs, ownerGuidRaw)
-                            if safeValid(found) then targetPawn = found end
-                        end)
-                    end
-                    if (not safeValid(targetPawn)) and ownerNameLow ~= "" and nameToPawn[ownerNameLow] then
-                        targetPawn = nameToPawn[ownerNameLow]
-                    end
-                    if not safeValid(targetPawn) then
-                        targetPawn = hostPawn
-                        offlineToHostCount = offlineToHostCount + 1
-                    end
+                    isOfflineToHost = true
                 end
             end
 
@@ -3260,94 +4806,68 @@ local function recoverDroppedBackpacks(recoverAllParty)
                 targetGroups[tAddr] = { pawn = targetPawn, bags = {} }
                 table.insert(targetGroupOrder, tAddr)
             end
-            table.insert(targetGroups[tAddr].bags, bag)
+            table.insert(targetGroups[tAddr].bags, { bag = bag, isOfflineToHost = isOfflineToHost })
+            matchedBagCount = matchedBagCount + 1
         end)
     end
 
-    -- 6. 对每位目标玩家的匹配背包，在其正前方地面按小扇形阵列错开落地
+    -- 6. 对每位目标玩家的匹配背包，确认玩家站稳地面后按候选顺序安全落位并复核实际坐标
     local totalRecovered = 0
+    local offlineRecoveredToHostCount = 0
+    local failedStayedCount = 0
+    local failedUnconfirmedCount = 0
+    local notGroundedBagCount = 0
+
     for _, tAddr in ipairs(targetGroupOrder) do
         local grp = targetGroups[tAddr]
         local pawn = grp.pawn
-        local bags = grp.bags
-        if safeValid(pawn) and #bags > 0 then
-            local pLoc = nil
-            local fwdX, fwdY = 1.0, 0.0
-            local rightX, rightY = 0.0, 1.0
-            pcall(function() pLoc = pawn:K2_GetActorLocation() end)
-            pcall(function()
-                local f = pawn:GetActorForwardVector()
-                if f then
-                    local len2d = math.sqrt((f.X or 0) * (f.X or 0) + (f.Y or 0) * (f.Y or 0))
-                    if len2d > 0.001 then
-                        fwdX = f.X / len2d
-                        fwdY = f.Y / len2d
-                        rightX = -fwdY
-                        rightY = fwdX
-                    end
-                end
-            end)
-
-            if pLoc then
-                local totalForPlayer = #bags
-                for idx, bag in ipairs(bags) do
-                    local forwardDist = 135.0
-                    local sideOffset = 0.0
-                    if totalForPlayer > 1 then
-                        -- 每排最多 5 个背包，左右间隔 65cm、前后排间距 70cm，避免碰撞箱重叠弹飞
-                        local row = math.floor((idx - 1) / 5)
-                        local col = (idx - 1) % 5
-                        local rowCount = math.min(5, totalForPlayer - row * 5)
-                        local centered = col - (rowCount - 1) * 0.5
-                        forwardDist = 140.0 + row * 70.0
-                        sideOffset = centered * 65.0
-                    end
-
-                    local destPos = {
-                        X = (pLoc.X or 0) + fwdX * forwardDist + rightX * sideOffset,
-                        Y = (pLoc.Y or 0) + fwdY * forwardDist + rightY * sideOffset,
-                        Z = (pLoc.Z or 0) + 45.0, -- 略抬高 45cm 让背包自然落回地面，避免卡入地底
-                    }
-                    if teleportLootBagSafely(bag, destPos) then
+        local entries = grp.bags
+        if safeValid(pawn) and #entries > 0 then
+            local pose = BagRecovery.resolveGroundedPlayerPose(pawn)
+            if not pose then
+                failedStayedCount = failedStayedCount + #entries
+                notGroundedBagCount = notGroundedBagCount + #entries
+            end
+            if pose then
+                local occupiedSpots = {}
+                local totalForPlayer = #entries
+                for idx, entry in ipairs(entries) do
+                    local candidates = BagRecovery.buildCandidateSpots(pose, idx, totalForPlayer)
+                    local status, diag = BagRecovery.teleportLootBagSafely(pawn, pawn, entry.bag, pose, candidates, occupiedSpots)
+                    if status == "ok" then
                         totalRecovered = totalRecovered + 1
+                        if entry.isOfflineToHost then
+                            offlineRecoveredToHostCount = offlineRecoveredToHostCount + 1
+                        end
+                    end
+                    if status == "failed_stayed" or status == "failed_restored" then
+                        failedStayedCount = failedStayedCount + 1
+                    end
+                    if status == "failed_unconfirmed" then
+                        failedUnconfirmedCount = failedUnconfirmedCount + 1
+                    end
+                    if status ~= "ok" and diag then
+                        logInfo(string.format(
+                            "背包落位失败诊断: status=%s feetZ=%.1f waistZ=%.1f clearanceZ=%.1f wall=%d noGround=%d pen=%d heightOob=%d traceErr=%d tpFalse=%d verifyFail=%d(%s) occ=%d",
+                            tostring(status), pose.feetZ, pose.waistZ, diag.clearanceZ or BagRecovery.BAG_REST_Z_OFFSET_UE,
+                            diag.wall, diag.no_ground, diag.penetrating, diag.height_oob, diag.trace_err,
+                            diag.teleport_false, diag.verify_fail, tostring(diag.lastVerifyReason or ""), diag.occupied
+                        ))
                     end
                 end
             end
         end
     end
 
-    -- 7. 生成清晰中文状态反馈（写入顶部状态栏与 UE4SS 控制台）
-    if totalRecovered == 0 then
-        if recoverAllParty then
-            if skippedEmpty > 0 then
-                lastStatusMessage = string.format("未发现非空玩家掉落背包（已自动跳过 %d 个空背包）", skippedEmpty)
-            else
-                lastStatusMessage = "当前世界未检测到任何可找回的玩家掉落背包"
-            end
-        else
-            if otherPlayerBagCount > 0 then
-                lastStatusMessage = string.format("未检测到属于你的掉落背包（另有 %d 个队友背包，可点“找回全队背包”）", otherPlayerBagCount)
-            elseif skippedEmpty > 0 then
-                lastStatusMessage = string.format("未发现属于你的非空掉落背包（已自动跳过 %d 个空背包）", skippedEmpty)
-            else
-                lastStatusMessage = "当前未检测到属于你的掉落背包"
-            end
-        end
-    else
-        if recoverAllParty then
-            if offlineToHostCount > 0 then
-                lastStatusMessage = string.format("已找回全队 %d 个掉落背包（其中 %d 个离线玩家背包已送至房主脚边）！",
-                    totalRecovered, offlineToHostCount)
-            else
-                lastStatusMessage = string.format("已将全队 %d 个掉落背包各自瞬移到对应玩家正前方地面！", totalRecovered)
-            end
-        else
-            lastStatusMessage = string.format("已将你的 %d 个掉落背包瞬移到正前方地面，按 E 即可拾取！", totalRecovered)
-        end
-    end
+    -- 7. 按实际送达/留在原位/未确认回滚计数生成清晰中文状态反馈（写入顶部状态栏与 UE4SS 控制台）
+    lastStatusMessage = BagRecovery.formatStatusMessage(
+        recoverAllParty, matchedBagCount, totalRecovered, offlineRecoveredToHostCount,
+        failedStayedCount, failedUnconfirmedCount, notGroundedBagCount, skippedEmpty, otherPlayerBagCount)
 
-    logInfo(string.format("一键找回背包完成: mode=%s recovered=%d wokeLod=%d skippedEmpty=%d offlineToHost=%d -> %s",
-        recoverAllParty and "all_party" or "self", totalRecovered, wokeLodCount, skippedEmpty, offlineToHostCount, lastStatusMessage))
+    logInfo(string.format(
+        "一键找回背包完成: mode=%s matched=%d recovered=%d offlineDelivered=%d failedStayed=%d failedUnconfirmed=%d notGrounded=%d wokeLod=%d skippedEmpty=%d -> %s",
+        recoverAllParty and "all_party" or "self", matchedBagCount, totalRecovered, offlineRecoveredToHostCount,
+        failedStayedCount, failedUnconfirmedCount, notGroundedBagCount, wokeLodCount, skippedEmpty, lastStatusMessage))
 end
 
 -- ============================================================
@@ -5090,7 +6610,9 @@ local function pollConfig()
 end
 
 --- 将当前世界状态、实时伤害/原版基准/死亡保护生效值及乳牙统计按脏检查原子写入 data/status.json（无变化时零写盘）。
-local function writeRuntimeStatus(inWorld, isHost, diffName, liveP, liveE, baseP, baseE, liveKeepInv, liveNoDurPenalty)
+local function writeRuntimeStatus(inWorld, isHost, diffName, liveP, liveE, baseP, baseE, liveKeepInv, liveNoDurPenalty,
+                                  liveFreeCraft, liveUnlockAll, hostCraftSynced, hostFreeCraft, hostUnlockAll,
+                                  clientFreeConfirmed, clientUnlockConfirmed, clientFreePending, clientUnlockPending)
     local encoded = json.encode({
         inWorld = inWorld,
         isHost = isHost,
@@ -5101,6 +6623,15 @@ local function writeRuntimeStatus(inWorld, isHost, diffName, liveP, liveE, baseP
         baseEnemyDamage = baseE,
         liveKeepInventoryOnDeath = liveKeepInv == true,
         liveNoDeathDurabilityPenalty = liveNoDurPenalty == true,
+        liveFreeCraft = liveFreeCraft == true,
+        liveUnlockAllRecipes = liveUnlockAll == true,
+        hostCraftSynced = hostCraftSynced == true,
+        hostFreeCraft = hostFreeCraft == true,
+        hostUnlockAllRecipes = hostUnlockAll == true,
+        clientFreeCraftConfirmed = clientFreeConfirmed == true,
+        clientUnlockAllConfirmed = clientUnlockConfirmed == true,
+        clientFreeCraftPending = clientFreePending == true,
+        clientUnlockAllPending = clientUnlockPending == true,
         uncollectedMilkMolars = molarStats.unMilk,
         uncollectedMegaMolars = molarStats.unMega,
         totalMilkMolars = molarStats.totMilk,
@@ -5128,7 +6659,23 @@ local function resolveActiveWorldObjects()
     local pc = UEHelpers.GetPlayerController()
     local pawn = safeValid(pc) and pc.Pawn or nil
     if not safeValid(pawn) then
-        return false, nil
+        -- 同房间死亡/重生期间本地 Pawn 会短暂失效，但房间 SurvivalGameState 仍未结束；
+        -- 仅在房间实际结束或切换到不同 SurvivalGameState 时才判为离图清理（见 CRAFT-01B）。
+        if catalogBuiltForWorld ~= nil then
+            local gs = nil
+            local okGs, foundGs = pcall(FindFirstOf, "SurvivalGameState")
+            if okGs and safeValid(foundGs) then
+                local okAddr, gsAddr = pcall(function() return foundGs:GetAddress() end)
+                if okAddr and gsAddr == catalogBuiltForWorld then
+                    gs = foundGs
+                    cachedGameState = foundGs
+                end
+            end
+            if safeValid(gs) then
+                return true, gs, pc
+            end
+        end
+        return false, nil, nil
     end
 
     local pAddr = pawn:GetAddress()
@@ -5149,10 +6696,10 @@ local function resolveActiveWorldObjects()
         end
     end
     if not safeValid(gs) then
-        return false, nil
+        return false, nil, nil
     end
 
-    return true, gs
+    return true, gs, pc
 end
 
 --- 游戏主线程统一调度入口（由 LoopInGameThreadWithDelay 在 GameThread 直接串行驱动，保证 Lua 栈与 UObject 100% 线程安全）。
@@ -5173,7 +6720,7 @@ local function onGameThreadTick()
         lastSlowTickClock = now
 
         local cfgChanged = pollConfig()
-        local inWorld, gs = resolveActiveWorldObjects()
+        local inWorld, gs, localPc = resolveActiveWorldObjects()
 
         if inWorld then
             local isHost = true
@@ -5226,7 +6773,8 @@ local function onGameThreadTick()
             end
 
             -- 缓存句柄轻心跳维持 USurvivalGameModeSettings 原地覆写（兼顾 ADR-0001 与零 GObjects 扫描）
-            local liveP, liveE, baseP, baseE, diffName, liveKeepInv, liveNoDurPenalty = applyGameModeSettings(isHost, gs)
+            local liveP, liveE, baseP, baseE, diffName, liveKeepInv, liveNoDurPenalty, liveFreeCraft, liveUnlockAll, hostCraftSynced, hostFreeCraft, hostUnlockAll, clientFreeConfirmed, clientUnlockConfirmed, clientFreePending, clientUnlockPending =
+                applyGameModeSettings(isHost, gs, localPc)
 
             -- 进图 2.5 秒后执行一次性初始扫描；彻底停用任何全图 LootComponent 扫表与周期全图 LOD 扫表（见 ADR-0004 / ADR-0005）
             local harvestKey = getHarvestConfigKey()
@@ -5235,7 +6783,8 @@ local function onGameThreadTick()
                 lastStackConfigKey = getStackConfigKey()
                 lastHarvestConfigKey = harvestKey
                 applyStackSizeMultiplier()
-                liveP, liveE, baseP, baseE, diffName, liveKeepInv, liveNoDurPenalty = applyGameModeSettings(isHost, gs)
+                liveP, liveE, baseP, baseE, diffName, liveKeepInv, liveNoDurPenalty, liveFreeCraft, liveUnlockAll, hostCraftSynced, hostFreeCraft, hostUnlockAll, clientFreeConfirmed, clientUnlockConfirmed, clientFreePending, clientUnlockPending =
+                    applyGameModeSettings(isHost, gs, localPc)
                 refreshWorldCatalogAndPins(true, false)
                 lastStatusMessage = "已就绪！按 M 查看乳牙与追踪资源，按 Insert/F8 调节参数"
             elseif worldInitialScanDone and (harvestKey ~= lastHarvestConfigKey) then
@@ -5245,7 +6794,9 @@ local function onGameThreadTick()
             -- 在世界句柄与设置刷新后再消费一次性操作指令，确保指令看到最新世界状态且反馈提示不被“正在加载”覆盖
             processActions()
 
-            writeRuntimeStatus(true, isHost, diffName, liveP, liveE, baseP, baseE, liveKeepInv, liveNoDurPenalty)
+            writeRuntimeStatus(true, isHost, diffName, liveP, liveE, baseP, baseE, liveKeepInv, liveNoDurPenalty,
+                liveFreeCraft, liveUnlockAll, hostCraftSynced, hostFreeCraft, hostUnlockAll,
+                clientFreeConfirmed, clientUnlockConfirmed, clientFreePending, clientUnlockPending)
         else
             processActions()
             -- 退出存档返回主菜单时先无损还原常驻蓝图 CDO 与旧世界设置，再清空瞬态对象地址与防刷黑名单缓存（绝不清空 cdoGameModeBaselines）
@@ -5293,7 +6844,7 @@ local function onGameThreadTick()
                     writeAtomicText(MAP_LIVE_PATH, json.encode({ mapOpen = false }))
                 end
             end
-            writeRuntimeStatus(false, true, "未进入存档", 1.0, 1.0, 1.0, 1.0, false, false)
+            writeRuntimeStatus(false, true, "未进入存档", 1.0, 1.0, 1.0, 1.0, false, false, false, false, false, false, false, false, false, false, false)
         end
     end
 end

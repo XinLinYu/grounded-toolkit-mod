@@ -1,0 +1,13 @@
+{
+  "upstreamRepo": "https://github.com/UE4SS-RE/RE-UE4SS",
+  "upstreamTag": "v4.0.0",
+  "upstreamCommit": "30afe5fff94a94c2313e220b2002059a080da9a0",
+  "patchFile": "patches/ue4ss-v4.0.0-polyhook2-virtualalloc.patch",
+  "patchSha256": "64A97A9A2F3D71AE201AC5C473F84D8CE8867491BEF5F8BB0D9684B4A35147A1",
+  "buildType": "Game__Shipping__Win64",
+  "unpatchedOfficialSha256": "3843D81A8280096B0DE3C750EEBF15507E374C250DC551CBF07E7BE7ACC1E2BA",
+  "ue4ssDll": {
+    "sha256": "EC9DD189E64ABA0796812999145DBEA7C78F6BE873BD0F53CBD8D76AAA7F4972",
+    "sizeBytes": 20705792
+  }
+}

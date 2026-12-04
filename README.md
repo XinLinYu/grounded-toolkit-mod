@@ -38,7 +38,7 @@
   &nbsp;·&nbsp;
   <a href="#screenshots"><strong>Screenshots / 功能截图</strong></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/XinLinYu/grounded-toolkit-mod/releases/latest"><strong>⬇️ Download v1.2.0 / 下载最新版</strong></a>
+  <a href="https://github.com/XinLinYu/grounded-toolkit-mod/releases/latest"><strong>⬇️ Download v1.2.1 / 下载最新版</strong></a>
 </p>
 
 </div>
@@ -125,13 +125,13 @@ Every multiplier and toggle can be adjusted live in-game without ever switching 
 
 | Requirement | Supported |
 | :--- | :--- |
-| **Latest Mod Version** | `v1.2.0` |
+| **Latest Mod Version** | `v1.2.1` |
 | **Game Version** | Steam **Grounded `v1.4.7`** |
 | **Operating System** | Windows 10 / Windows 11 (64-bit) |
 | **Graphics API** | DirectX 12 (default) & DirectX 11 (auto fallback) |
 | **Extra Runtimes** | None required (MSVC runtime statically linked `/MT`, RE-UE4SS bundled) |
 
-1. Download the latest portable archive **`GroundedQoL_v1.2.0.zip`** from the [GitHub Releases page](https://github.com/XinLinYu/grounded-toolkit-mod/releases/latest).
+1. Download the latest portable archive **`GroundedQoL_v1.2.1.zip`** from the [GitHub Releases page](https://github.com/XinLinYu/grounded-toolkit-mod/releases/latest).
 2. In Steam, right-click **Grounded** → **Manage** → **Browse local files**, and open:
    ```text
    Grounded\Maine\Binaries\Win64\
@@ -179,12 +179,12 @@ Wait **2–3 seconds** after loading a save for the initial world scan to comple
 | **One-Click Backpack Recovery** | **Host can recover team bags** | Host-controlled; "Recover Team Backpacks" teleports each online player's bags to their own feet |
 | **One-Click Max Mutations** | **Shared with entire team** | Host-controlled (grayed out on clients); unlocks & maxes all mutations for self or all online teammates (including unmodded/crossplay) and saves permanently |
 | **Map Waypoints & Resource Surveyor Heatmap** | **Shared with entire team** | Uses native multiplayer sync; visible directly on teammates' maps |
-| **Free Workbench / Inventory Crafting** | **Host only (clients need mod)** | Unmodded clients' Craft buttons stay disabled when missing mats; host can craft items for the team, or clients can install the same zip and toggle it |
+| **Free Workbench / Inventory Crafting** | **Compatible host + mod clients** | Host can toggle **Team Free Crafting** to auto-sync all compatible clients; when team-wide is off, both host and compatible clients can independently toggle **Personal Free Crafting** (per-player on host; vanilla hosts keep vanilla rules) |
 | **Item Stack Size Multiplier** | **Recommended for teammates** | Host and chests use expanded stacks, but unmodded clients' local UI caps manual splits at vanilla limits; installing the same zip with matching multiplier syncs cleanly |
 | **M-Map Molars & Custom Resource Tracker** | **Independent per client (Molars shared)** | Teammates who install the zip get their own independent tracker list (clients track full-map foliage plus synced nearby nodes/creatures/chests); Milk Molars & SCA.B sync natively across the team |
 
 > [!TIP]
-> **Co-op Tip:** Simply share `GroundedQoL_v1.2.0.zip` with your teammates and have them extract it into `Maine\Binaries\Win64\` for a fully synchronized stack size, free crafting, and independent M-Map radar experience.
+> **Co-op Tip:** Simply share `GroundedQoL_v1.2.1.zip` with your teammates and have them extract it into `Maine\Binaries\Win64\` for a fully synchronized stack size, free crafting, and independent M-Map radar experience.
 
 ---
 
@@ -210,7 +210,21 @@ Close the game and remove `dwmapi.dll` and the `ue4ss` folder from `Maine\Binari
 
 ### Changelog
 
-#### `v1.2.0` (Latest — One-Click Max Mutations & Built-In Update Check)
+#### `v1.2.1` (Latest — Isolated UE4SS Trampoline Pages, Co-op Personal Free Crafting v2 & Backpack Recovery Hardening)
+- **Custom Isolated-Page `RE-UE4SS v4.0.0` Eliminating PolyHook2 Heap DEP Crashes ([ADR-0010](./docs/adr/0010-isolated-ue4ss-polyhook2-trampoline-pages.md))**:
+  - Patched upstream `PolyHook_2_0` to allocate x64 hook trampolines on dedicated `VirtualAlloc` pages locked to `PAGE_EXECUTE_READ` (W^X) + `FlushInstructionCache` instead of shared default heap pages, eliminating random `0xC0000005` (DEP) crashes on `ProcessLocalScriptFunction` and other hooks; archived the minimal patch, build manifest, and build script in `patches/` and `scripts/build_ue4ss.ps1`, with strict SHA256/PE verification and atomic packaging in `deploy.ps1`.
+- **Co-op Personal & Team Free Crafting with Bidirectional v2 Host Confirmation ([ADR-0001](./docs/adr/0001-in-place-gamemode-settings.md))**:
+  - Split Free Crafting and Unlock All Recipes into **Host Team** and **Personal** toggles so compatible clients can independently toggle personal free crafting/recipes when team-wide is off, adjudicated per initiating player on the host while preserving vanilla rules under vanilla or older incompatible hosts.
+  - Upgraded in-memory sync to a self-authenticated 3-band v2 protocol (`0xA00000` host beacon with `hostTag` fingerprint, `0xB00000` host-authoritative per-client ACK slot, `0xC00000` sequenced preference RPC): separates local checkbox state from host confirmation (displays pending sync until confirmed for both enable and disable), prevents misidentifying stale teammate signals as the host, preserves confirmed client preferences across same-room host respawns, and cleans up on player leave (`MulticastNotifyPlayerLeave`) or room switch.
+- **Stone-Surface / Tilted Backpack Recovery & Windows IME Hardening ([ADR-0002](./docs/adr/0002-teleport-lootbag-to-player-feet.md))**:
+  - Worked around UE4SS 4.x `OutHit` bitfield masking (`bStartPenetrating`), dynamically computed current and upright collision clearance to land tilted backpacks cleanly on elevated stone surfaces with upright fallback, removed collision-less forced placement, and enforced grounded stance checks, 220 UE pickup-range readback verification, and rollback confirmation.
+  - Hardened window-thread Windows IME (TSF/CUAS) focus recovery in `dx11_hook.cpp` when opening the overlay search box.
+- **Automated Regression Suite Expanded to 55 Lua Cases (`L1–L42` incl. `L5a`, `L6b–L6j`, `L36b–L36c`) + Full DX11 & DX12 Overlay Suites**.
+
+<details>
+<summary><strong>Earlier Releases (<code>v1.2.0</code>, <code>v1.1.2</code>, <code>v1.1.1</code> &amp; <code>v1.1.0</code>)</strong></summary>
+
+#### `v1.2.0` (One-Click Max Mutations & Built-In Update Check)
 - **One-Click Unlock & Max Mutations (Host Authority, [ADR-0007](./docs/adr/0007-host-authority-mutation-unlock.md))**:
   - Added Section `6. 突变一键解锁并满阶` in Tab 1 with **Unlock My Mutations** (`解锁我的突变并满阶`) and **Unlock Team Mutations** (`解锁全队突变并满阶`).
   - Iterates `PerksTable` via native `UPerkComponent::UnlockPerkTier(rowHandle, maxTier)` on the host, replicating natively to online teammates (including unmodded and crossplay players) and persisting with the save while preserving equipped mutations, loadouts, slots, and Steam achievements.
@@ -219,9 +233,6 @@ Close the game and remove `dwmapi.dll` and the `ue4ss` folder from `Maine\Binari
 - **Single Source of Truth `VERSION` & Expanded Regression Suite**:
   - Unified version metadata in root `VERSION` (consumed by CMake, Lua, and `deploy.ps1`).
   - Expanded automated regression tests to **43 Lua cases (`L1–L42` incl. `L5a`)** plus DX12/DX11 C++ overlay tests covering mutation unlock and update check flows.
-
-<details>
-<summary><strong>Earlier Releases (<code>v1.1.2</code>, <code>v1.1.1</code> &amp; <code>v1.1.0</code>)</strong></summary>
 
 #### `v1.1.2` (Zero-Compounding Damage Baseline, Hot-Reload Snapshot & Host Authority)
 - **Eliminated Cross-Reload Damage Multiplier Compounding & Switch Restore Failure ([ADR-0001](./docs/adr/0001-in-place-gamemode-settings.md))**:
@@ -258,17 +269,19 @@ Close the game and remove `dwmapi.dll` and the `ue4ss` folder from `Maine\Binari
 ├── VERSION                     # Single source of truth for Mod version (read by CMake, Lua, and deploy.ps1)
 ├── GLOSSARY.md                 # Domain glossary (vanilla baselines, host authority, pickup multiplier, etc.)
 ├── docs/
-│   ├── adr/                    # Architecture Decision Records (ADR-0001 ~ ADR-0008)
-│   └── images/                 # Latest v1.1.2 feature showcase screenshots
+│   ├── adr/                    # Architecture Decision Records (ADR-0001 ~ ADR-0010)
+│   └── images/                 # Feature showcase screenshots
 ├── lua/
-│   ├── GroundedQoL/Scripts/    # UE4SS Lua logic layer (GameThread-only scheduler, CDO baseline guard, pickup/hauling hooks, mutations, map scanner)
-│   └── tests/                  # Offline Lua regression suite (43 test cases L1~L42 incl. L5a)
+│   ├── GroundedQoL/Scripts/    # UE4SS Lua logic layer (GameThread-only scheduler, v2 co-op craft sync, CDO baseline guard, pickup/hauling hooks, mutations, map scanner)
+│   └── tests/                  # Offline Lua regression suite (55 test cases L1~L42 incl. L5a, L6b–L6j, L36b–L36c)
 ├── overlay/
 │   ├── CMakeLists.txt          # CMake x64 Release build (statically linked /MT)
 │   ├── src/                    # C++ DX12/DX11 Dear ImGui overlay, update checker, hybrid IME & Slate FGeometry M-Map renderer
 │   └── tests/                  # Real DX12 / DX11 SwapChain automated regression test host
+├── patches/                    # Isolated-page RE-UE4SS v4.0.0 PolyHook2 VirtualAlloc/W^X patch & verified manifest
+├── scripts/                    # Out-of-tree RE-UE4SS isolated-page build script (build_ue4ss.ps1)
 ├── third_party/                # Dear ImGui & MinHook (Git submodules) + nlohmann/json
-└── deploy.ps1                  # One-click Release x64 build, game deployment & portable zip packager
+└── deploy.ps1                  # Verified UE4SS staging, Release x64 build, game deployment & atomic zip packager
 ```
 
 #### Build, Test & Deploy
@@ -277,7 +290,7 @@ git clone --recursive https://github.com/XinLinYu/grounded-toolkit-mod.git
 ```
 Prerequisites: Visual Studio 2022 / 2026 (C++ Desktop workload + CMake), Windows 10/11 SDK, and RE-UE4SS compatible with Grounded `v1.4.7`.
 ```powershell
-# Build Release x64, deploy to Grounded, and package dist/GroundedQoL_v1.2.0.zip
+# Build Release x64, deploy to Grounded, and package dist/GroundedQoL_v1.2.1.zip
 powershell -ExecutionPolicy Bypass -File .\deploy.ps1 -GameDir "G:\SteamLibrary\steamapps\common\Grounded"
 
 # Run automated regression tests
@@ -369,9 +382,9 @@ lua.exe .\lua\tests\lua_regression_test.lua
 
 ### 适用版本与安装方法
 
-- **当前最新版本**：`v1.2.0`（适配 Steam 版 Grounded `v1.4.7`，兼容 DirectX 12 与 DirectX 11，支持 Windows 10 / 11 64 位）。
+- **当前最新版本**：`v1.2.1`（适配 Steam 版 Grounded `v1.4.7`，兼容 DirectX 12 与 DirectX 11，支持 Windows 10 / 11 64 位）。
 - **安装步骤（3 步完成，无需额外运行库）**：
-  1. 前往本仓库的 [Releases 页面](https://github.com/XinLinYu/grounded-toolkit-mod/releases/latest) 下载最新版绿色安装包 `GroundedQoL_v1.2.0.zip`。
+  1. 前往本仓库的 [Releases 页面](https://github.com/XinLinYu/grounded-toolkit-mod/releases/latest) 下载最新版绿色安装包 `GroundedQoL_v1.2.1.zip`。
   2. 在 Steam 库中右键点击 **Grounded** → **管理** → **浏览本地文件**，依次进入目录：
      ```text
      Grounded\Maine\Binaries\Win64\
@@ -420,12 +433,12 @@ lua.exe .\lua\tests\lua_regression_test.lua
 | **一键找回掉落背包（我的 / 全队）** | **房主可帮全队找回** | 仅房主可操作（客机端灰显提示）；房主点击「找回全队背包」后，在线队友的背包会直接瞬移到各自脚边 |
 | **突变一键解锁并满阶（我的 / 全队）** | **全队完全共享** | 仅房主可操作（客机端灰显提示）；房主点击「解锁全队突变并满阶」后，所有在线队友（含未装 Mod 与跨平台队友）立即同步并随存档保存 |
 | **M 地图快捷路标 & 原版扫描热区** | **全队完全共享** | 调用游戏原版联机同步接口，队友地图直接可见 |
-| **工作台 / 背包免费制作** | **仅房主可直接免费点制作** | 为保留 Steam 成就，未装 Mod 的队友界面“制作”按钮在缺材料时仍会灰显；房主可免费做好放箱子给队友，或让队友也解压同款压缩包并勾选该项 |
+| **工作台 / 背包免费制作** | **兼容主客机按需开关** | 房主可开启「全队免费制作」自动同步给已装同版 Mod 的队友；房主关闭全队时，兼容房主与客机也可各自独立开关「个人免费制作」互不影响（加入未装兼容 Mod 的原版房主时维持原版规则） |
 | **物品堆叠上限倍率** | **建议队友一起安装** | 主机与箱子按大堆叠生效，但未装 Mod 的队友手动拖拽拆分时，本地 UI 仍按原版上限截断；队友解压压缩包并设成相同倍率即可完美同步 |
 | **M 地图乳牙与独立追踪标点 / 菜单** | **各自独立追踪（乳牙共享）** | 队友解压压缩包即可各自独立勾选并仅在本机 M 地图显示追踪标点（客机自动追踪全图植被及周边已同步的采集点/生物/宝箱，主客机互不共享）；乳牙/高级乳牙/SCA.B 由游戏原生全队共享同步 |
 
 > [!TIP]
-> **联机小贴士**：只需把下载的 `GroundedQoL_v1.2.0.zip` 直接发给队友，让队友解压到自己的 `Maine\Binaries\Win64\` 目录下，双方即可享受到完全一致的大堆叠、免费制作与全图实时追踪体验。
+> **联机小贴士**：只需把下载的 `GroundedQoL_v1.2.1.zip` 直接发给队友，让队友解压到自己的 `Maine\Binaries\Win64\` 目录下，双方即可享受到完全一致的大堆叠、免费制作与全图实时追踪体验。
 
 ---
 
@@ -454,7 +467,21 @@ lua.exe .\lua\tests\lua_regression_test.lua
 
 ### 更新日志
 
-#### `v1.2.0`（突变一键满阶与内置自动更新检查 / 最新）
+#### `v1.2.1`（隔离跳板页版 UE4SS、客机免费制作双向确认与石面找包加固 / 最新）
+- **自编译隔离跳板页版 `RE-UE4SS v4.0.0`，根治 PolyHook2 共享堆页 DEP 闪退（[ADR-0010](./docs/adr/0010-isolated-ue4ss-polyhook2-trampoline-pages.md)）**：
+  - 将上游 `PolyHook_2_0` x64 钩子跳板从默认进程堆共享页改为独立 `VirtualAlloc` 私有页并锁定为 `PAGE_EXECUTE_READ`（W^X）+ `FlushInstructionCache`，从源头消除 `ProcessLocalScriptFunction` 等钩子触发的 `0xC0000005`（DEP）随机闪退；仓库归档最小补丁与验收清单（`patches/`）及构建脚本（`scripts/build_ue4ss.ps1`），`deploy.ps1` 升级为固定暂存副本 PE/SHA256 强校验与同卷原子替换打包。
+- **联机免费制作与全配方解锁拆分「全队 / 个人」并升级双向 v2 确认协议（[ADR-0001](./docs/adr/0001-in-place-gamemode-settings.md)）**：
+  - 房主可开关「全队免费制作 / 全队解锁配方」自动同步兼容客机；全队关闭时，兼容房主与客机可各自独立勾选「个人开关」，由房主端按实际发起玩家隔离裁决，未开启的队友与加入原版房主时均维持原版规则。
+  - 升级三段纯内存 v2 协议（`0xA00000` 房主身份指纹信标 + `0xB00000` 房主权威下发的客机确认槽 + `0xC00000` 带序偏好 RPC）：严格分离「已勾选」与「房主已应用」，开启与关闭均等待当前房主回写确认槽，未确认时菜单显示「待同步」且不提前点亮本地制作，拒绝上一轮旧候选码；接收端双向核验 `hostTag` 与服务端确认槽防止误认队友残留旧值；房主同房死亡重生保留已确认客机偏好，仅在离房、切档或 `MulticastNotifyPlayerLeave` 时及时清理。
+- **一键找回背包石面/侧倒姿态适配与输入法焦点加固（[ADR-0002](./docs/adr/0002-teleport-lootbag-to-player-feet.md)）**：
+  - 规避 UE4SS 4.x `OutHit` 位域漏掩码导致的 `bStartPenetrating` 误判；动态计算当前姿态与目标扶正姿态碰撞净空并优先保留原旋转落位，原姿态受阻时按扶正净空回退；彻底移除无碰撞硬放，补齐站稳检测、220 UE 就地拾取读回复核、多包防重叠与失败回滚确认。
+  - 优化 `dx11_hook.cpp` 窗口线程 TSF/CUAS 输入法激活流程，提升菜单搜索框中文打字稳定性。
+- **全量回归测试扩容至 55 项 Lua 用例（`L1 ~ L42` 含 `L5a`、`L6b–L6j`、`L36b–L36c`）与完整 DX11 / DX12 C++ 悬浮层测试**。
+
+<details>
+<summary><strong>历史版本更新日志（<code>v1.2.0</code>、<code>v1.1.2</code>、<code>v1.1.1</code> &amp; <code>v1.1.0</code>）</strong></summary>
+
+#### `v1.2.0`（突变一键满阶与内置自动更新检查）
 - **新增突变一键解锁并满阶（房主权威，[ADR-0007](./docs/adr/0007-host-authority-mutation-unlock.md)）**：
   - 菜单第一页新增「6. 突变一键解锁并满阶」区块，房主可一键点击「解锁我的突变并满阶」或「解锁全队突变并满阶」；
   - 遍历原版 `PerksTable` 调用 `UPerkComponent::UnlockPerkTier(rowHandle, maxTier)`，由引擎原生同步给当前在线客机（含未装 Mod 或跨平台队友）并随存档永久保存，完整保留已装备突变、套装、槽位与 Steam 成就。
@@ -464,9 +491,6 @@ lua.exe .\lua\tests\lua_regression_test.lua
 - **版本号单一事实来源 `VERSION` 与回归测试扩容**：
   - 统一根目录 `VERSION` 供 CMake、Lua 与 `deploy.ps1` 共享读取；
   - Lua 自动化回归测试扩容至 **43 项用例（`L1 ~ L42` 含 `L5a`）**，并扩展 DX12/DX11 C++ 悬浮层测试覆盖突变按钮与自动检查更新链路。
-
-<details>
-<summary><strong>历史版本更新日志（<code>v1.1.2</code>、<code>v1.1.1</code> &amp; <code>v1.1.0</code>）</strong></summary>
 
 #### `v1.1.2`（伤害倍率复利根治、热重载基准保护与房主权威收口）
 - **彻底根治跨读档伤害倍率复利暴增与开关还原失效（[ADR-0001](./docs/adr/0001-in-place-gamemode-settings.md)）**：
@@ -503,21 +527,23 @@ lua.exe .\lua\tests\lua_regression_test.lua
 ├── VERSION                     # 插件版本号单一事实来源（CMake / Lua / deploy.ps1 统一读取）
 ├── GLOSSARY.md                 # 领域术语表（统一难度原版基准、战斗伤害倍率、死亡保护、掉落背包、房主权威、采集入包倍率与独立追踪定义）
 ├── docs/
-│   ├── adr/                    # 架构决策记录（ADR-0001~0008）
-│   └── images/                 # 最新版本 v1.1.2 各功能界面截图
+│   ├── adr/                    # 架构决策记录（ADR-0001~0010）
+│   └── images/                 # 各功能界面截图
 ├── lua/
 │   ├── GroundedQoL/Scripts/
-│   │   ├── main.lua            # UE4SS Lua 逻辑层（纯 GameThread 调度、CDO 基准防污染与会话快照、入包倍率、搬运瞬时缩放、死亡保护与客机多源地图扫描）
+│   │   ├── main.lua            # UE4SS Lua 逻辑层（纯 GameThread 调度、双向 v2 免费制作同步、CDO 基准防污染与会话快照、入包倍率、搬运瞬时缩放、死亡保护与客机多源地图扫描）
 │   │   ├── mutations.lua       # 突变一键解锁并满阶（纯 Lua 房主权威实现，见 ADR-0007）
 │   │   └── json.lua            # 轻量级 JSON 编解码库
 │   └── tests/
-│       └── lua_regression_test.lua  # Lua 逻辑层全场景离线自动化回归测试套件（43 项用例 L1~L42 含 L5a）
+│       └── lua_regression_test.lua  # Lua 逻辑层全场景离线自动化回归测试套件（55 项用例 L1~L42 含 L5a/L6b–L6j/L36b–L36c）
 ├── overlay/
 │   ├── CMakeLists.txt          # CMake 构建配置（静态链接 MSVC 运行时 /MT）
 │   ├── src/                    # C++ DX12/DX11 双后端 Dear ImGui 悬浮菜单与 M 地图投影渲染
 │   └── tests/                  # 真实 DX12 / DX11 SwapChain 自动化回归测试宿主
+├── patches/                    # 隔离跳板页版 RE-UE4SS v4.0.0 PolyHook2 VirtualAlloc/W^X 补丁与验收清单
+├── scripts/                    # 仓库外隔离版 RE-UE4SS 构建脚本（build_ue4ss.ps1）
 ├── third_party/                # Dear ImGui / MinHook (Git Submodules) 与 nlohmann/json
-└── deploy.ps1                  # 一键编译 Release x64、部署到游戏目录并打包联机绿色压缩包
+└── deploy.ps1                  # 隔离版 UE4SS 强校验、一键编译 Release x64、部署到游戏目录并原子打包联机绿色压缩包
 ```
 
 #### 从源码编译、测试与部署

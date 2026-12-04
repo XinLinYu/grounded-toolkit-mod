@@ -172,6 +172,9 @@ end
 local function makePlayer(opts)
     local ps = makeUObject("SurvivalPlayerState", "PS_" .. opts.name, {
         PlayerGuid = opts.guid,
+        Score = opts.score or 0.0,
+        _netUpdates = 0,
+        ForceNetUpdate = function(self) self._netUpdates = self._netUpdates + 1 end,
         GetPlayerGuid = function(self) return self.PlayerGuid end,
         GetPlayerName = function(self) return makeFName(opts.name) end,
         _surveyedHandles = {},
@@ -208,11 +211,44 @@ local function makePlayer(opts)
             return nil
         end,
     })
+    local capsuleHalfH = opts.capsuleHalfH or 88.0
+    local groundZ = opts.groundZ or (opts.z - capsuleHalfH)
+    local cap = (opts.noCapsule == true) and nil or makeUObject("CapsuleComponent", "Cap_" .. opts.name, {
+        _halfH = capsuleHalfH,
+        GetScaledCapsuleHalfHeight = function(self) return self._halfH end,
+    })
+    local cm = (opts.noMovement == true) and nil or makeUObject("CharacterMovementComponent", "Move_" .. opts.name, {
+        MovementMode = opts.movementMode or 1,
+        _onGround = (opts.onGround ~= false),
+        _falling = (opts.isFalling == true),
+        _swimming = (opts.isSwimming == true),
+        _flying = (opts.isFlying == true),
+        CurrentFloor = (opts.noCurrentFloor == true) and nil or {
+            bBlockingHit = (opts.floorBlocking ~= false),
+            bWalkableFloor = (opts.floorWalkable ~= false),
+            HitResult = {
+                ImpactPoint = { X = opts.x, Y = opts.y, Z = groundZ },
+                Location = { X = opts.x, Y = opts.y, Z = groundZ },
+                bBlockingHit = true,
+                bStartPenetrating = false,
+            },
+        },
+        IsMovingOnGround = function(self)
+            if self._falling or self._swimming or self._flying then return false end
+            return self._onGround == true and (self.MovementMode == 1 or self.MovementMode == 2)
+        end,
+        IsFalling = function(self) return self._falling == true or self.MovementMode == 3 end,
+        IsSwimming = function(self) return self._swimming == true or self.MovementMode == 4 end,
+        IsFlying = function(self) return self._flying == true or self.MovementMode == 5 end,
+    })
     pawn = makeUObject("SurvivalPlayerCharacter", "Char_" .. opts.name, {
         PlayerGuid = opts.guid,
         PlayerState = ps,
         _loc = { X = opts.x, Y = opts.y, Z = opts.z },
         _fwd = { X = opts.fx or 1, Y = opts.fy or 0, Z = 0 },
+        _groundZ = groundZ,
+        CapsuleComponent = cap,
+        CharacterMovement = cm,
         IsA = function(_, clsOrPath)
             if clsOrPath == "/Script/Maine.SurvivalPlayerCharacter" then return true end
             if type(clsOrPath) == "table" and clsOrPath._classPath == "/Script/Maine.SurvivalPlayerCharacter" then return true end
@@ -226,7 +262,7 @@ local function makePlayer(opts)
     return pawn, ps
 end
 
---- 构造模拟 ALootBag（含类型、空包状态、物理速度重置记录、瞬移降级开关与联机同步计数）。
+--- 构造模拟 ALootBag（含类型、空包状态、物理速度重置记录、瞬移结果/自定义偏移与联机同步计数）。
 local function makeLootBag(opts)
     local invItems = {}
     for i = 1, (opts.itemCount or 0) do
@@ -249,11 +285,17 @@ local function makeLootBag(opts)
     local bag = makeUObject("LootBag", opts.fullName or ("BP_Backpack_C_" .. opts.id), {
         _id = opts.id,
         _loc = { X = opts.x or 0, Y = opts.y or 0, Z = opts.z or 0 },
+        _rot = opts.rot and { Pitch = opts.rot.Pitch or 0, Yaw = opts.rot.Yaw or 0, Roll = opts.rot.Roll or 0 }
+            or { Pitch = 0, Yaw = 0, Roll = 0 },
         _destroying = opts.destroying == true,
         _rejectTeleportTo = opts.rejectTeleportTo == true,
+        _rejectTeleportPred = opts.rejectTeleportPred,
+        _onTeleportTo = opts.onTeleportTo,
         _movedCount = 0,
         _usedFallbackSetLoc = false,
         _resyncCount = 0,
+        _flushDormancyCount = 0,
+        _forceNetUpdateCount = 0,
         LootBagType = opts.bagType, -- 1=PlayerBackpack, 0=Undefined(BuildingLootBag)
         OwnerPlayerGuid = opts.ownerGuid or { A = 0, B = 0, C = 0, D = 0 },
         OwnerName = makeFName(opts.ownerName or ""),
@@ -261,20 +303,36 @@ local function makeLootBag(opts)
         RootComponent = root,
         IsActorBeingDestroyed = function(self) return self._destroying end,
         K2_GetActorLocation = function(self) return { X = self._loc.X, Y = self._loc.Y, Z = self._loc.Z } end,
-        K2_TeleportTo = function(self, dest, _rot)
+        K2_GetActorRotation = function(self) return { Pitch = self._rot.Pitch, Yaw = self._rot.Yaw, Roll = self._rot.Roll } end,
+        K2_TeleportTo = function(self, dest, rot)
+            if self._onTeleportTo then
+                return self._onTeleportTo(self, dest, rot)
+            end
             if self._rejectTeleportTo then return false end
+            if self._rejectTeleportPred and self._rejectTeleportPred(dest, rot) then return false end
             self._loc = { X = dest.X, Y = dest.Y, Z = dest.Z }
+            if rot then
+                self._rot = { Pitch = rot.Pitch or 0, Yaw = rot.Yaw or 0, Roll = rot.Roll or 0 }
+            end
             self._movedCount = self._movedCount + 1
             return true
         end,
         K2_SetActorLocation = function(self, dest, _sweep, _hit, _teleport)
+            self._usedFallbackSetLoc = true
             self._loc = { X = dest.X, Y = dest.Y, Z = dest.Z }
             self._movedCount = self._movedCount + 1
-            self._usedFallbackSetLoc = true
             return true
         end,
         ResyncReplicationTransform = function(self)
             self._resyncCount = self._resyncCount + 1
+            -- 模拟真实引擎行为：ALootBag::ResyncReplicationTransform 会用旧 ReplicatedMovement.Location 覆写世界坐标
+            self._loc = { X = 0.0, Y = 0.0, Z = 0.0 }
+        end,
+        FlushNetDormancy = function(self)
+            self._flushDormancyCount = self._flushDormancyCount + 1
+        end,
+        ForceNetUpdate = function(self)
+            self._forceNetUpdateCount = self._forceNetUpdateCount + 1
         end,
     })
     return bag
@@ -366,7 +424,7 @@ local function buildWorld(opts)
         x = 1000, y = 2000, z = 300,
         fx = 1, fy = 0,
     })
-    local mateBPawn = makePlayer({
+    local mateBPawn, mateBPs = makePlayer({
         name = "TeammateBob",
         guid = { A = 5, B = 6, C = 7, D = 8 },
         x = 9000, y = 9000, z = 500,
@@ -374,6 +432,8 @@ local function buildWorld(opts)
     })
 
     world.hostPawn = hostPawn
+    world.hostPs = hostPs
+    world.mateBPs = mateBPs
     world.teammates = { hostPawn, mateBPawn }
     world.pc = makeUObject("SurvivalPlayerController", "PC_Host", {
         Pawn = hostPawn,
@@ -392,6 +452,7 @@ local function buildWorld(opts)
 
     world.gs = makeUObject("SurvivalGameState", "GS_World_" .. tostring(opts.worldTag or "A"), {
         HasAuthority = function() return world.isHost end,
+        PlayerArray = { hostPs, mateBPs },
         SurvivalModeManagerComponent = modeMgr,
         PartyComponent = makeUObject("PartyComponent", "PartyComp", {
             PartyMembers = world.teammates,
@@ -479,9 +540,53 @@ local gameInstanceMock = makeUObject("SurvivalGameInstance", "GI", {
     FoliageMappings = nil,
 })
 
+local mockKismetSystemLibrary = makeUObject("KismetSystemLibrary", "/Script/Engine.Default__KismetSystemLibrary", {
+    LineTraceSingle = function(_, worldCtx, startPos, endPos, _channel, _complex, _ignore, _drawType, outHit)
+        if world.traceHandler then
+            return world.traceHandler(worldCtx, startPos, endPos, outHit)
+        end
+        local isDownward = (endPos.Z < startPos.Z - 5.0)
+            and (math.abs(endPos.X - startPos.X) < 1.0)
+            and (math.abs(endPos.Y - startPos.Y) < 1.0)
+        if not isDownward then
+            if world.wallCheck and world.wallCheck(startPos, endPos) then
+                outHit.ImpactPoint = { X = (startPos.X + endPos.X) * 0.5, Y = (startPos.Y + endPos.Y) * 0.5, Z = startPos.Z }
+                outHit.Location = outHit.ImpactPoint
+                outHit.PenetrationDepth = 0.0
+                outHit.Time = 0.5
+                outHit.Distance = math.sqrt((endPos.X - startPos.X)^2 + (endPos.Y - startPos.Y)^2) * 0.5
+                outHit.bBlockingHit = true
+                outHit.bStartPenetrating = false
+                return true
+            end
+            return false
+        end
+        local floorZ = nil
+        if world.floorAt then
+            floorZ = world.floorAt(startPos.X, startPos.Y, worldCtx)
+        elseif worldCtx and worldCtx._groundZ then
+            floorZ = worldCtx._groundZ
+        end
+        if type(floorZ) == "number" and floorZ <= startPos.Z and floorZ >= endPos.Z then
+            local totalZ = math.max(1.0, startPos.Z - endPos.Z)
+            local distZ = math.max(0.0, startPos.Z - floorZ)
+            outHit.ImpactPoint = { X = startPos.X, Y = startPos.Y, Z = floorZ }
+            outHit.Location = outHit.ImpactPoint
+            outHit.PenetrationDepth = 0.0
+            outHit.Distance = distZ
+            outHit.Time = distZ / totalZ
+            outHit.bBlockingHit = true
+            outHit.bStartPenetrating = false
+            return true
+        end
+        return false
+    end,
+})
+
 package.loaded["UEHelpers"] = {
     GetGameInstance = function() return gameInstanceMock end,
     GetGameViewportClient = function() return world.mutationViewport end,
+    GetKismetSystemLibrary = function() return mockKismetSystemLibrary end,
     GetPlayerController = function()
         perfCounters.playerControllerQueries = perfCounters.playerControllerQueries + 1
         return world.inWorld and world.pc or nil
@@ -536,6 +641,9 @@ local function getMockUClass(path)
 end
 
 _G.StaticFindObject = function(path)
+    if path == "/Script/Engine.Default__KismetSystemLibrary" then
+        return mockKismetSystemLibrary
+    end
     if path == "/Script/OEIText.Default__OEITextLibrary" then
         return makeUObject("OEITextLibrary", path, {
             GetLocStringText = function(_, loc)
@@ -860,25 +968,29 @@ runCase("L5: 一键找回我的背包（仅唤醒房主远距包、绝不唤醒 
     assertEq(bagOfflineC._movedCount, 0, "找回我的背包时不得移动离线玩家背包")
     assertEq(bagDestroying._movedCount, 0, "正在销毁的背包必须被跳过")
 
-    -- 3. 物理速度清零 + 联机坐标同步
+    -- 3. 物理速度清零 + UE4 标准服务端复制同步（严禁调用 ResyncReplicationTransform）
     assertEq(bagHostLoaded.RootComponent.linVel.Z, 0, "瞬移前必须清空线性物理速度防止落地弹飞")
     assertEq(bagHostLoaded.RootComponent.angVel.X, 0, "瞬移前必须清空角速度")
-    assertEq(bagHostLoaded._resyncCount, 1, "移动后必须调用 ResyncReplicationTransform 同步联机坐标")
-    assertEq(bagHostRemote._resyncCount, 1, "远距背包移动后也必须同步联机坐标")
+    assertEq(bagHostLoaded._resyncCount, 0, "严禁调用客户端回拉接口 ResyncReplicationTransform（否则覆写坐标并触发回箱）")
+    assertEq(bagHostRemote._resyncCount, 0, "远距唤醒背包同样严禁调用 ResyncReplicationTransform")
+    assertEq(bagHostLoaded._flushDormancyCount, 1, "移动后必须调用 FlushNetDormancy 唤醒网络休眠")
+    assertEq(bagHostLoaded._forceNetUpdateCount, 1, "移动后必须调用 ForceNetUpdate 触发权威坐标广播")
+    assertEq(bagHostRemote._flushDormancyCount, 1, "远距背包移动后必须调用 FlushNetDormancy")
+    assertEq(bagHostRemote._forceNetUpdateCount, 1, "远距背包移动后必须调用 ForceNetUpdate")
 
-    -- 4. 校验前方扇形错开坐标（房主在 (1000, 2000, 300) 面向 +X，2 个包应在 X=1140, Z=345, Y 错开 65cm）
-    assertNear(bagHostLoaded._loc.X, 1140.0, 0.1, "背包 1 X 坐标应在房主正前方 140cm")
-    assertNear(bagHostRemote._loc.X, 1140.0, 0.1, "背包 2 X 坐标应在房主正前方 140cm")
-    assertNear(bagHostLoaded._loc.Z, 345.0, 0.1, "背包 1 Z 坐标应抬高 45cm 防穿模")
-    assertNear(bagHostRemote._loc.Z, 345.0, 0.1, "背包 2 Z 坐标应抬高 45cm 防穿模")
-    assertNear(math.abs(bagHostLoaded._loc.Y - bagHostRemote._loc.Y), 65.0, 0.1, "多背包左右间距应为 65cm 避免碰撞重叠")
+    -- 4. 校验前方扇形错开坐标（房主在 (1000, 2000, 300) 面向 +X，真实脚底地面 Z=212，2 个包应在 X=1095, Z=212+15=227, Y 错开 55 UE 单位）
+    assertNear(bagHostLoaded._loc.X, 1095.0, 0.1, "背包 1 X 坐标应在房主正前方 95 UE 单位（游戏内约 0.95 cm）")
+    assertNear(bagHostRemote._loc.X, 1095.0, 0.1, "背包 2 X 坐标应在房主正前方 95 UE 单位（游戏内约 0.95 cm）")
+    assertNear(bagHostLoaded._loc.Z, 227.0, 0.1, "背包 1 Z 坐标应贴合真实地面高度 212 + 15 = 227 UE 单位")
+    assertNear(bagHostRemote._loc.Z, 227.0, 0.1, "背包 2 Z 坐标应贴合真实地面高度 212 + 15 = 227 UE 单位")
+    assertNear(math.abs(bagHostLoaded._loc.Y - bagHostRemote._loc.Y), 55.0, 0.1, "多背包左右间距应为 55 UE 单位避免碰撞重叠")
 
     local st = readJsonFile(modDataDir .. "\\status.json")
     assertContains(st.lastMessage, "2 个掉落背包", "顶部状态栏应明确回报找回 2 个背包")
 end)
 
-runCase("L6: 一键找回全队背包（在线队友各回脚边、降级瞬移兜底、离线玩家归房主、仍排除 68 宝箱与建筑袋）", function()
-    -- 仅保留已加载的 bagMateB 以验证精确 1 包落点，同时保留 68 个未加载 Ominent 宝箱验证 0 唤醒
+runCase("L6: 一键找回全队背包（禁用无碰撞硬放、受拒队友包如实报部分成功、离线包送至房主脚边、排除 68 宝箱与建筑袋）", function()
+    -- 仅保留已加载的 bagMateB（模拟狭小洞穴全部安全传送被拒），验证绝不降级 bSweep=false 硬塞，且部分成功计数精确
     world.lods = { lodHostRemote, unloadedBuildingLod, unloadedEmptyHostLod }
     for _, cl in ipairs(ominentChestLods) do table.insert(world.lods, cl) end
     world.gs.LODActorManagerComponent.LODActors = world.lods
@@ -890,21 +1002,21 @@ runCase("L6: 一键找回全队背包（在线队友各回脚边、降级瞬移�
     for _, cl in ipairs(ominentChestLods) do chestWoke = chestWoke + cl._convertCalled end
     assertEq(chestWoke, 0, "全队找回时 68 个未加载 Ominent 宝箱唤醒次数也必须严格为 0")
 
-    -- TeammateBob 位于 (9000, 9000, 500) 面向 +Y，单个包应落在 (9000, 9135, 545)，且走降级 K2_SetActorLocation
-    assertEq(bagMateB._movedCount, 1, "在线队友 Bob 的背包应被找回")
-    assertEq(bagMateB._usedFallbackSetLoc, true, "K2_TeleportTo 返回 false 时必须自动降级调用 K2_SetActorLocation")
-    assertEq(bagMateB._resyncCount, 1, "队友背包瞬移后必须触发联机坐标同步")
-    assertNear(bagMateB._loc.X, 9000.0, 0.1, "Bob 背包 X 坐标应贴合 Bob")
-    assertNear(bagMateB._loc.Y, 9135.0, 0.1, "Bob 背包 Y 坐标应在 Bob 正前方(+Y) 135cm")
-    assertNear(bagMateB._loc.Z, 545.0, 0.1, "Bob 背包 Z 坐标应在 Bob 上方 45cm")
+    -- TeammateBob 的背包因 K2_TeleportTo 全拒：严禁调用 K2_SetActorLocation 硬塞，必须停留在原位 (-20000, -20000, 0)
+    assertEq(bagMateB._movedCount, 0, "全部安全传送被拒时不得计为已移动")
+    assertEq(bagMateB._usedFallbackSetLoc, false, "彻底禁用 bSweep=false 的 K2_SetActorLocation 无碰撞硬放")
+    assertEq(bagMateB._resyncCount, 0, "队友背包严禁调用 ResyncReplicationTransform")
+    assertEq(bagMateB._flushDormancyCount, 0, "未发生移动的背包不应触发网络刷新")
+    assertNear(bagMateB._loc.X, -20000.0, 0.1, "移动被拒的队友背包应留在原位 X")
+    assertNear(bagMateB._loc.Y, -20000.0, 0.1, "移动被拒的队友背包应留在原位 Y")
 
-    -- OfflineCharlie 的背包应送至房主正前方（与房主 2 个包一起排成 3 包扇形，间距 65cm 无重叠）
+    -- OfflineCharlie 的背包应送至房主正前方（与房主 2 个包一起排成 3 包扇形，间距 55 UE 单位无重叠）
     assertEq(bagOfflineC._movedCount, 1, "离线玩家 Charlie 的背包应送至房主脚边代收")
-    assertNear(bagOfflineC._loc.X, 1140.0, 0.1, "离线玩家背包应落在房主正前方")
-    assertNear(bagOfflineC._loc.Z, 345.0, 0.1, "离线玩家背包 Z 高度应与房主抬高一致")
+    assertNear(bagOfflineC._loc.X, 1095.0, 0.1, "离线玩家背包应落在房主正前方 95 UE 单位")
+    assertNear(bagOfflineC._loc.Z, 227.0, 0.1, "离线玩家背包 Z 高度应贴合房主真实地面 212 + 15 = 227")
     assertTrue(
-        math.abs(bagOfflineC._loc.Y - bagHostLoaded._loc.Y) >= 64.9 and
-        math.abs(bagOfflineC._loc.Y - bagHostRemote._loc.Y) >= 64.9,
+        math.abs(bagOfflineC._loc.Y - bagHostLoaded._loc.Y) >= 54.9 and
+        math.abs(bagOfflineC._loc.Y - bagHostRemote._loc.Y) >= 54.9,
         "离线玩家背包与房主背包在扇形阵列中不得重叠"
     )
 
@@ -913,8 +1025,622 @@ runCase("L6: 一键找回全队背包（在线队友各回脚边、降级瞬移�
     assertEq(bagHostEmpty._movedCount, 0, "全队找回同样跳过空背包")
 
     local st = readJsonFile(modDataDir .. "\\status.json")
-    assertContains(st.lastMessage, "4 个掉落背包", "应回报全队共找回 4 个非空玩家背包")
-    assertContains(st.lastMessage, "1 个离线玩家背包已送至房主脚边", "应明确提示离线玩家背包已送至房主脚边")
+    assertContains(st.lastMessage, "已找回全队 3 个掉落背包", "应按实际送达准确回报 3 个成功（绝不把失败的队友包算进去）")
+    assertContains(st.lastMessage, "其中 1 个离线玩家背包已送至房主脚边", "离线玩家背包实际送达房主后应计入代收提示")
+    assertContains(st.lastMessage, "另有 1 个", "应如实回报另有 1 个未能移动")
+end)
+
+runCase("L6b: 单背包贴墙阻挡时按「正前方 -> 较近/侧前方 -> 脚边」回退安全地面，无阻挡时精准落于正前方 95 UE", function()
+    local bagClear = makeLootBag({
+        id = "HostClearSingle", bagType = 1, itemCount = 3,
+        ownerGuid = { A = 1, B = 2, C = 3, D = 4 }, ownerName = "HostAlice",
+        x = -12000, y = 8000, z = -300,
+    })
+    world.lods = {}
+    world.gs.LODActorManagerComponent.LODActors = world.lods
+    world.loadedBags = { bagClear }
+    sendAction("recover_my_backpacks")
+    stepTick(1.0)
+    assertNear(bagClear._loc.X, 1095.0, 0.1, "单背包无阻挡应落在玩家正前方 95 UE 单位")
+    assertNear(bagClear._loc.Y, 2000.0, 0.1, "单背包无阻挡应居中于玩家正前方")
+    assertNear(bagClear._loc.Z, 227.0, 0.1, "单背包无阻挡 Z 应贴合真实地面 212 + 15 = 227")
+    assertEq(bagClear._resyncCount, 0, "单背包找回严禁调用 ResyncReplicationTransform")
+
+    -- 模拟前方与侧前方均被墙体紧贴阻挡（X > 1020 全拒），必须回退到玩家真实脚底地面 (1000, 2000, 227)
+    local bagWallBlocked = makeLootBag({
+        id = "HostWallBlocked", bagType = 1, itemCount = 3,
+        ownerGuid = { A = 1, B = 2, C = 3, D = 4 }, ownerName = "HostAlice",
+        x = -15000, y = 9000, z = -300,
+        rejectTeleportPred = function(dest) return dest.X > 1020.0 end,
+    })
+    world.loadedBags = { bagWallBlocked }
+    sendAction("recover_my_backpacks")
+    stepTick(1.0)
+    assertEq(bagWallBlocked._usedFallbackSetLoc, false, "贴墙回退严禁使用无碰撞硬放")
+    assertNear(bagWallBlocked._loc.X, 1000.0, 0.1, "前方受阻且较近/侧前方均被拒时 X 应回退到玩家脚边")
+    assertNear(bagWallBlocked._loc.Y, 2000.0, 0.1, "前方受阻时 Y 应回退到玩家脚边")
+    assertNear(bagWallBlocked._loc.Z, 227.0, 0.1, "贴墙回退 Z 应为真实地面 212 + 15 = 227（而非胶囊中心 + 20）")
+    assertEq(bagWallBlocked._resyncCount, 0, "贴墙回退同样严禁调用 ResyncReplicationTransform")
+end)
+
+runCase("L6c: 全部移动被引擎拒绝时「找回我的背包」与「找回全队背包」均零误报且零硬放", function()
+    local bagBlockedSelf = makeLootBag({
+        id = "BlockedSelf", bagType = 1, itemCount = 2,
+        ownerGuid = { A = 1, B = 2, C = 3, D = 4 }, ownerName = "HostAlice",
+        x = -8000, y = -9000, z = 50,
+        rejectTeleportTo = true,
+    })
+    world.lods = {}
+    world.gs.LODActorManagerComponent.LODActors = world.lods
+    world.loadedBags = { bagBlockedSelf }
+
+    sendAction("recover_my_backpacks")
+    stepTick(1.0)
+    assertEq(bagBlockedSelf._movedCount, 0, "找回我的背包被全拒时不应发生移动")
+    assertEq(bagBlockedSelf._usedFallbackSetLoc, false, "找回我的背包严禁降级调用 K2_SetActorLocation")
+    local stSelf = readJsonFile(modDataDir .. "\\status.json")
+    assertContains(stSelf.lastMessage, "未能将 1 个掉落背包安全落到地面", "找回我的背包全拒时必须如实报失败")
+    assertTrue(not stSelf.lastMessage:find("已找回") and not stSelf.lastMessage:find("已将你的"), "找回我的背包全拒时严禁误报成功")
+
+    sendAction("recover_all_backpacks")
+    stepTick(1.0)
+    assertEq(bagBlockedSelf._movedCount, 0, "找回全队背包被全拒时同样不应发生移动")
+    assertEq(bagBlockedSelf._usedFallbackSetLoc, false, "找回全队背包严禁降级调用 K2_SetActorLocation")
+    local stAll = readJsonFile(modDataDir .. "\\status.json")
+    assertContains(stAll.lastMessage, "未能将 1 个掉落背包安全落到地面", "找回全队背包全拒时必须如实报失败")
+    assertTrue(not stAll.lastMessage:find("已找回") and not stAll.lastMessage:find("已将全队"), "找回全队背包全拒时严禁误报成功")
+end)
+
+runCase("L6d: 先确认人站稳（忽略非行走态过期 CurrentFloor、读不到时用真实胶囊探测、绝不用 -88 硬猜）", function()
+    local savedCm = world.hostPawn.CharacterMovement
+    local savedCap = world.hostPawn.CapsuleComponent
+
+    local bagAir = makeLootBag({
+        id = "AirTest", bagType = 1, itemCount = 2,
+        ownerGuid = { A = 1, B = 2, C = 3, D = 4 }, ownerName = "HostAlice",
+        x = -5000, y = -5000, z = 100,
+    })
+    world.lods = {}
+    world.gs.LODActorManagerComponent.LODActors = world.lods
+    world.loadedBags = { bagAir }
+
+    -- 1. 跳跃/下落中（MovementMode=3, IsMovingOnGround=false）即便 CurrentFloor 残留上次行走时的旧命中，也必须拒绝
+    savedCm.MovementMode = 3
+    savedCm._onGround = false
+    savedCm._falling = true
+    sendAction("recover_my_backpacks")
+    stepTick(1.0)
+    assertEq(bagAir._movedCount, 0, "玩家下落中即使 CurrentFloor 残留旧命中也不得移动背包")
+    local stFall = readJsonFile(modDataDir .. "\\status.json")
+    assertContains(stFall.lastMessage, "未站稳实体地面", "应明确提示玩家未站稳实体地面")
+
+    -- 2. 游泳中同样拒绝
+    savedCm.MovementMode = 4
+    savedCm._falling = false
+    savedCm._swimming = true
+    sendAction("recover_my_backpacks")
+    stepTick(1.0)
+    assertEq(bagAir._movedCount, 0, "玩家游泳中不得移动背包")
+
+    -- 3. 恢复站地但 CurrentFloor 不可读且没有 CapsuleComponent -> 不得用固定 -88 猜脚底，必须拒绝
+    savedCm.MovementMode = 1
+    savedCm._swimming = false
+    savedCm._onGround = true
+    local origFloor = savedCm.CurrentFloor
+    savedCm.CurrentFloor = nil
+    world.hostPawn.CapsuleComponent = nil
+    sendAction("recover_my_backpacks")
+    stepTick(1.0)
+    assertEq(bagAir._movedCount, 0, "读不到 CurrentFloor 且无真实胶囊高度时绝不用 -88 猜测脚底")
+
+    -- 4. 恢复真实 CapsuleComponent（设实际半高 75 UE，脚底实测地面 Z=225），应通过真实胶囊 + 向下探测成功落于 Z=240
+    world.hostPawn.CapsuleComponent = savedCap
+    local origHalfH = savedCap._halfH
+    local origGnd = world.hostPawn._groundZ
+    savedCap._halfH = 75.0
+    world.hostPawn._groundZ = 225.0
+    sendAction("recover_my_backpacks")
+    stepTick(1.0)
+    assertEq(bagAir._movedCount, 1, "读不到 CurrentFloor 但具备真实胶囊高度与地面探测时应安全落位")
+    assertNear(bagAir._loc.Z, 240.0, 0.1, "落点 Z 应基于真实胶囊向下探测命中的 225 + 15 = 240")
+
+    -- 还原 hostPawn 夹具状态
+    savedCap._halfH = origHalfH
+    world.hostPawn._groundZ = origGnd
+    savedCm.CurrentFloor = origFloor
+end)
+
+runCase("L6e: 悬崖边（前方无地/落差超 120 UE）与贴墙射线阻挡均自动跳过危险点并落于周边安全地面", function()
+    local bagCliff = makeLootBag({
+        id = "CliffBag", bagType = 1, itemCount = 3,
+        ownerGuid = { A = 1, B = 2, C = 3, D = 4 }, ownerName = "HostAlice",
+        x = -9000, y = 4000, z = 0,
+    })
+    world.lods = {}
+    world.gs.LODActorManagerComponent.LODActors = world.lods
+    world.loadedBags = { bagCliff }
+
+    -- 模拟玩家面向 +X 站在悬崖边缘：X > 1050 处地面暴跌至 -500（落差 > 120 UE）
+    world.floorAt = function(x, _y, _ctx)
+        if x > 1050.0 then return -500.0 end
+        return 212.0
+    end
+    sendAction("recover_my_backpacks")
+    stepTick(1.0)
+    assertEq(bagCliff._movedCount, 1, "悬崖边应跳过深渊前方并安全回退至有实体地面的周边点")
+    assertTrue(bagCliff._loc.X <= 1050.0, "悬崖边背包绝不可落在 X>1050 的深渊上方")
+    assertNear(bagCliff._loc.Z, 227.0, 0.1, "悬崖回退落点必须贴合安全地面 Z=212+15=227")
+
+    -- 模拟玩家正前方 X=1040 处有一堵墙（水平射线撞墙），应绕开墙后区域
+    local bagWallRay = makeLootBag({
+        id = "WallRayBag", bagType = 1, itemCount = 3,
+        ownerGuid = { A = 1, B = 2, C = 3, D = 4 }, ownerName = "HostAlice",
+        x = -9500, y = 4500, z = 0,
+    })
+    world.loadedBags = { bagWallRay }
+    world.floorAt = nil
+    world.wallCheck = function(s, e)
+        return (s.X <= 1040.0 and e.X >= 1040.0) or (e.X <= 1040.0 and s.X >= 1040.0)
+    end
+    sendAction("recover_my_backpacks")
+    stepTick(1.0)
+    assertEq(bagWallRay._movedCount, 1, "前方水平射线撞墙时应跳过墙后点并落在同侧安全地面")
+    assertTrue(bagWallRay._loc.X < 1040.0, "贴墙召回的背包绝不可穿透到 X>=1040 墙后")
+
+    world.wallCheck = nil
+    world.floorAt = nil
+end)
+
+runCase("L6f: 多包贴墙回退绝不堆叠到同一点（各包分配独立非重叠安全槽位）", function()
+    local b1 = makeLootBag({ id = "MultiWall1", bagType = 1, itemCount = 2, ownerGuid = { A = 1, B = 2, C = 3, D = 4 }, ownerName = "HostAlice", x = -1000, y = -1000, z = 0 })
+    local b2 = makeLootBag({ id = "MultiWall2", bagType = 1, itemCount = 2, ownerGuid = { A = 1, B = 2, C = 3, D = 4 }, ownerName = "HostAlice", x = -1100, y = -1000, z = 0 })
+    local b3 = makeLootBag({ id = "MultiWall3", bagType = 1, itemCount = 2, ownerGuid = { A = 1, B = 2, C = 3, D = 4 }, ownerName = "HostAlice", x = -1200, y = -1000, z = 0 })
+    world.lods = {}
+    world.gs.LODActorManagerComponent.LODActors = world.lods
+    world.loadedBags = { b1, b2, b3 }
+
+    -- 正前方 X >= 1040 全部被墙体封死，迫使 3 个包全部走脚边/侧向回退
+    world.wallCheck = function(s, e)
+        return (s.X <= 1040.0 and e.X >= 1040.0) or (e.X <= 1040.0 and s.X >= 1040.0)
+    end
+    sendAction("recover_my_backpacks")
+    stepTick(1.0)
+
+    assertEq(b1._movedCount, 1, "多包贴墙回退：包 1 应成功落位")
+    assertEq(b2._movedCount, 1, "多包贴墙回退：包 2 应成功落位")
+    assertEq(b3._movedCount, 1, "多包贴墙回退：包 3 应成功落位")
+    local function xyDist(p, q)
+        return math.sqrt((p.X - q.X) ^ 2 + (p.Y - q.Y) ^ 2)
+    end
+    assertTrue(xyDist(b1._loc, b2._loc) >= 35.0, "包 1 与包 2 绝不可回退到同一点")
+    assertTrue(xyDist(b1._loc, b3._loc) >= 35.0, "包 1 与包 3 绝不可回退到同一点")
+    assertTrue(xyDist(b2._loc, b3._loc) >= 35.0, "包 2 与包 3 绝不可回退到同一点")
+    assertTrue(b1._loc.X < 1040.0 and b2._loc.X < 1040.0 and b3._loc.X < 1040.0, "全部 3 个包都必须留在墙体同侧")
+
+    world.wallCheck = nil
+end)
+
+runCase("L6f2: 16 包平地召回与超距外滑反例均严格遵守 220 UE 水平硬上限（超距换点、无合格点如实失败并回滚）", function()
+    local function xyDist(p, q)
+        return math.sqrt((p.X - q.X) ^ 2 + (p.Y - q.Y) ^ 2)
+    end
+
+    -- 1) 平地 16 个自己的背包：第 11/15/16 号原始扇形点分别达 232.65/232.65/260 UE，必须换用 220 UE 内候选点
+    local bags16 = {}
+    for i = 1, 16 do
+        bags16[i] = makeLootBag({
+            id = "Flat16_" .. tostring(i), bagType = 1, itemCount = 2,
+            ownerGuid = { A = 1, B = 2, C = 3, D = 4 }, ownerName = "HostAlice",
+            x = -3000 - i * 20, y = -2000, z = 0,
+        })
+    end
+    world.lods = {}
+    world.gs.LODActorManagerComponent.LODActors = world.lods
+    world.loadedBags = bags16
+
+    sendAction("recover_my_backpacks")
+    stepTick(1.0)
+
+    local landed16 = {}
+    for _, b in ipairs(bags16) do
+        if b._movedCount > 0 then
+            local d = xyDist(b._loc, world.hostPawn._loc)
+            assertTrue(d <= 220.0, string.format("16 包召回中 %s 实际落点距玩家 %.2f UE，超出 220 UE 硬上限", b._id, d))
+            table.insert(landed16, b)
+        end
+    end
+    assertEq(#landed16, 16, "平地 16 包应通过切换 220 UE 内候选点全部安全送达")
+    for i = 1, #landed16 do
+        for j = i + 1, #landed16 do
+            assertTrue(xyDist(landed16[i]._loc, landed16[j]._loc) >= 35.0, "16 包落点两两间距必须 >= 35 UE")
+        end
+    end
+
+    -- 2) 引擎把落在 205 UE 候选点的背包向外微滑 20 UE 至 225 UE（漂移 <= 35 UE 但距玩家 > 220 UE），无其他地面时必须复核拒绝并回滚原位
+    local origX, origY, origZ = -6100.0, 4200.0, 77.0
+    local bags12 = {}
+    for i = 1, 11 do
+        bags12[i] = makeLootBag({
+            id = "Pad12_" .. tostring(i), bagType = 1, itemCount = 1,
+            ownerGuid = { A = 1, B = 2, C = 3, D = 4 }, ownerName = "HostAlice",
+            x = -6000 - i * 10, y = 4000, z = 50,
+        })
+    end
+    -- 第 12 号包主候选点为 (1205, 1945) 距玩家 212.25 UE；仅开放该点附近地面并模拟引擎外滑 +15 UE 至 (1220, 1945) = 226.77 UE > 220 UE
+    local bagPushedPast220 = makeLootBag({
+        id = "PushedPast220", bagType = 1, itemCount = 2,
+        ownerGuid = { A = 1, B = 2, C = 3, D = 4 }, ownerName = "HostAlice",
+        x = origX, y = origY, z = origZ,
+        onTeleportTo = function(self, dest, _rot)
+            if math.abs(dest.X - origX) < 1.0 and math.abs(dest.Y - origY) < 1.0 then
+                self._loc = { X = origX, Y = origY, Z = origZ }
+                return true
+            end
+            self._loc = { X = dest.X + 15.0, Y = dest.Y, Z = dest.Z }
+            self._movedCount = self._movedCount + 1
+            return true
+        end,
+    })
+    bags12[12] = bagPushedPast220
+    world.loadedBags = bags12
+    world.floorAt = function(x, y, _ctx)
+        if x >= 1200.0 and x <= 1230.0 and math.abs(y - 1945.0) <= 10.0 then return 212.0 end
+        return nil
+    end
+    sendAction("recover_my_backpacks")
+    stepTick(1.0)
+    assertNear(bagPushedPast220._loc.X, origX, 0.1, "外滑超 220 UE 且无其他合格点时必须回滚确认回原位 X")
+    assertNear(bagPushedPast220._loc.Y, origY, 0.1, "外滑超 220 UE 且无其他合格点时必须回滚确认回原位 Y")
+    assertNear(bagPushedPast220._loc.Z, origZ, 0.1, "外滑超 220 UE 且无其他合格点时必须回滚确认回原位 Z")
+    local stOver = readJsonFile(modDataDir .. "\\status.json")
+    assertTrue(not stOver.lastMessage:find("已找回") and not stOver.lastMessage:find("已将你的"),
+        "超 220 UE 被拒且全部失败时绝不可误报找回成功")
+    world.floorAt = nil
+
+    -- 3) 26 包超出 220 UE 内可用非重叠槽位数时：成功包均 <= 220 UE，其余如实失败并留在原位
+    local bags26 = {}
+    for i = 1, 26 do
+        bags26[i] = makeLootBag({
+            id = "Crowd26_" .. tostring(i), bagType = 1, itemCount = 1,
+            ownerGuid = { A = 1, B = 2, C = 3, D = 4 }, ownerName = "HostAlice",
+            x = -8000 - i * 15, y = -3000, z = 10,
+        })
+    end
+    world.loadedBags = bags26
+    sendAction("recover_my_backpacks")
+    stepTick(1.0)
+    local okCount, stayedCount = 0, 0
+    for i, b in ipairs(bags26) do
+        if b._movedCount > 0 then
+            okCount = okCount + 1
+            assertTrue(xyDist(b._loc, world.hostPawn._loc) <= 220.0, "26 包场景中所有计为成功的包都必须在 220 UE 内")
+        end
+        if b._movedCount == 0 then
+            stayedCount = stayedCount + 1
+            assertNear(b._loc.X, -8000 - i * 15, 0.1, "未分到 220 UE 内槽位的包必须留在原位")
+        end
+    end
+    assertTrue(okCount > 0 and stayedCount > 0, "26 包场景应覆盖部分成功与超槽位如实失败")
+    local st26 = readJsonFile(modDataDir .. "\\status.json")
+    assertTrue(st26.lastMessage:find(string.format("已找回%d 个掉落背包", okCount), 1, true) ~= nil,
+        "26 包部分成功状态提示必须与实际 220 UE 内送达数严格一致，实际: " .. tostring(st26.lastMessage))
+    assertTrue(st26.lastMessage:find(string.format("另有 %d 个", stayedCount), 1, true) ~= nil,
+        "26 包部分成功状态提示必须如实报告未能落位的剩余包数，实际: " .. tostring(st26.lastMessage))
+end)
+
+runCase("L6g: 引擎返回 true 但把包滑到玩家身后/隔墙/错层时，读回复核必须拦截并回滚确认原位", function()
+    local origX, origY, origZ = -7777.0, 6666.0, 123.0
+    local bagSlidBehind = makeLootBag({
+        id = "SlidBehind", bagType = 1, itemCount = 3,
+        ownerGuid = { A = 1, B = 2, C = 3, D = 4 }, ownerName = "HostAlice",
+        x = origX, y = origY, z = origZ,
+        onTeleportTo = function(self, dest, _rot)
+            -- 回滚调用（目标就是原位）放行还原；否则模拟引擎返回 true 却把包滑到玩家身后 20 UE (980, 2000, 227)
+            if math.abs(dest.X - origX) < 1.0 and math.abs(dest.Y - origY) < 1.0 then
+                self._loc = { X = origX, Y = origY, Z = origZ }
+                return true
+            end
+            self._loc = { X = 980.0, Y = 2000.0, Z = 227.0 }
+            self._movedCount = self._movedCount + 1
+            return true
+        end,
+    })
+    -- 仅放行第一个前方候选（墙体封住脚边避免侧槽真落到 980 附近命中）
+    world.lods = {}
+    world.gs.LODActorManagerComponent.LODActors = world.lods
+    world.loadedBags = { bagSlidBehind }
+    world.floorAt = function(x, y, _ctx)
+        if math.abs(x - 1095.0) < 1.0 and math.abs(y - 2000.0) < 1.0 then return 212.0 end
+        return nil
+    end
+
+    sendAction("recover_my_backpacks")
+    stepTick(1.0)
+    assertNear(bagSlidBehind._loc.X, origX, 0.1, "复核失败后必须将已位移背包回滚确认回原位 X")
+    assertNear(bagSlidBehind._loc.Y, origY, 0.1, "复核失败后必须将已位移背包回滚确认回原位 Y")
+    assertNear(bagSlidBehind._loc.Z, origZ, 0.1, "复核失败后必须将已位移背包回滚确认回原位 Z")
+    local st = readJsonFile(modDataDir .. "\\status.json")
+    assertTrue(not st.lastMessage:find("已找回") and not st.lastMessage:find("已将你的"), "滑到身后被复核拦截后绝不可误报找回成功")
+
+    world.floorAt = nil
+end)
+
+runCase("L6h: 复核失败且无法确认回滚原位时单独告警（不说留在原位），且离线包失败时不提前计入代收", function()
+    local origX, origY, origZ = -4444.0, 5555.0, 88.0
+    local bagUnconfirmed = makeLootBag({
+        id = "UnconfirmedRollback", bagType = 1, itemCount = 2,
+        ownerGuid = { A = 1, B = 2, C = 3, D = 4 }, ownerName = "HostAlice",
+        x = origX, y = origY, z = origZ,
+        onTeleportTo = function(self, dest, _rot)
+            -- 回滚调用也失败：模拟包被引擎移动到错层 (1095, 2000, 999) 后无法恢复原位
+            if math.abs(dest.X - origX) < 1.0 and math.abs(dest.Y - origY) < 1.0 then
+                return false
+            end
+            self._loc = { X = 1095.0, Y = 2000.0, Z = 999.0 }
+            self._movedCount = self._movedCount + 1
+            return true
+        end,
+    })
+    world.lods = {}
+    world.gs.LODActorManagerComponent.LODActors = world.lods
+    world.loadedBags = { bagUnconfirmed }
+
+    sendAction("recover_my_backpacks")
+    stepTick(1.0)
+    local stUnconf = readJsonFile(modDataDir .. "\\status.json")
+    assertContains(stUnconf.lastMessage, "移动后复核未通过且未能确认回到原位", "无法确认回滚原位时必须单独给出警示")
+    assertTrue(not stUnconf.lastMessage:find("留在原位"), "恢复不了原位时严禁说留在原位")
+
+    -- 验证离线玩家背包移动失败时，绝不在分组阶段提前计入 offlineRecoveredToHostCount
+    local bagHostOk = makeLootBag({
+        id = "HostOkForOfflineCheck", bagType = 1, itemCount = 2,
+        ownerGuid = { A = 1, B = 2, C = 3, D = 4 }, ownerName = "HostAlice",
+        x = -3000, y = -3000, z = 0,
+    })
+    local bagOfflineFail = makeLootBag({
+        id = "OfflineFail", bagType = 1, itemCount = 2,
+        ownerGuid = { A = 9, B = 9, C = 9, D = 9 }, ownerName = "OfflineCharlie",
+        x = 30000, y = 30000, z = 0,
+        rejectTeleportTo = true,
+    })
+    world.loadedBags = { bagHostOk, bagOfflineFail }
+    sendAction("recover_all_backpacks")
+    stepTick(1.0)
+    assertEq(bagHostOk._movedCount, 1, "房主自己的包应成功找回")
+    assertEq(bagOfflineFail._movedCount, 0, "离线玩家的包移动失败应保持原位")
+    local stOff = readJsonFile(modDataDir .. "\\status.json")
+    assertContains(stOff.lastMessage, "已找回全队 1 个掉落背包", "实际仅送达 1 个背包")
+    assertContains(stOff.lastMessage, "另有 1 个", "应如实回报另有 1 个失败")
+    assertTrue(not stOff.lastMessage:find("离线玩家背包已送至房主脚边"), "离线包未实际送达时绝不可在文案里计为已送至房主脚边")
+end)
+
+runCase("L6i: 规避 UE4SS OutHit 位域漏掩码缺陷（bStartPenetrating 误报 true 仍正常落位）与动态背包碰撞净空", function()
+    -- 1) 复现真实 UE4SS 4.x 缺陷：正常命中石块平台 (Z=212) 时，UE4SS 因 GetNonTrivialLocal 漏掩码把 bStartPenetrating 恒定写为 true，
+    --    但非位域数值字段 PenetrationDepth=0, Time>0, Distance>0；背包必须正常落位而不是全部误判失败！
+    local bagStone = makeLootBag({
+        id = "StonePlatformBag", bagType = 1, itemCount = 4,
+        ownerGuid = { A = 1, B = 2, C = 3, D = 4 }, ownerName = "HostAlice",
+        x = -12000, y = 8000, z = 50,
+    })
+    -- 模拟中心锚点背包（碰撞半高 30 UE -> pivotAboveBottom=30 -> 动态净空 = 30 + 6 = 36 UE）
+    bagStone.GetActorBounds = function(self, _onlyColliding, originOut, extentOut, _includeChildren)
+        originOut.X = self._loc.X
+        originOut.Y = self._loc.Y
+        originOut.Z = self._loc.Z
+        extentOut.X = 24.0
+        extentOut.Y = 24.0
+        extentOut.Z = 30.0
+    end
+    world.lods = {}
+    world.gs.LODActorManagerComponent.LODActors = world.lods
+    world.loadedBags = { bagStone }
+    world.traceHandler = function(_worldCtx, startPos, endPos, outHit)
+        local isDown = (endPos.Z < startPos.Z - 5.0)
+            and (math.abs(endPos.X - startPos.X) < 1.0)
+            and (math.abs(endPos.Y - startPos.Y) < 1.0)
+        if not isDown then return false end
+        local floorZ = 212.0
+        local distZ = math.max(0.0, startPos.Z - floorZ)
+        outHit.ImpactPoint = { X = startPos.X, Y = startPos.Y, Z = floorZ }
+        outHit.Location = outHit.ImpactPoint
+        outHit.PenetrationDepth = 0.0
+        outHit.Distance = distZ
+        outHit.Time = distZ / math.max(1.0, startPos.Z - endPos.Z)
+        outHit.bBlockingHit = true
+        outHit.bStartPenetrating = true -- 精确模拟 UE4SS 4.x 位域漏掩码污染
+        return true
+    end
+
+    sendAction("recover_my_backpacks")
+    stepTick(1.0)
+    assertEq(bagStone._movedCount, 1, "UE4SS 位域误报 bStartPenetrating=true 时不得误杀正常石块平台落点")
+    assertNear(bagStone._loc.X, 1095.0, 0.1, "石块平台无阻挡时应正常落于正前方 95 UE")
+    assertNear(bagStone._loc.Z, 248.0, 0.1, "动态碰撞净空应按 GetActorBounds 抬高至 212 + 30 + 6 = 248 UE 避免贴地穿模")
+    local stStone = readJsonFile(modDataDir .. "\\status.json")
+    assertContains(stStone.lastMessage, "已将你的 1 个掉落背包安全落到身边地面", "石块平台应正常报告找回成功")
+
+    -- 2) 验证真实起点穿透（PenetrationDepth > 0 或 Time=0 & Distance=0）依然被严格拦截
+    local bagRealPen = makeLootBag({
+        id = "RealPenBag", bagType = 1, itemCount = 2,
+        ownerGuid = { A = 1, B = 2, C = 3, D = 4 }, ownerName = "HostAlice",
+        x = -9999, y = 7777, z = 42,
+    })
+    world.loadedBags = { bagRealPen }
+    world.traceHandler = function(_worldCtx, startPos, endPos, outHit)
+        local isDown = (endPos.Z < startPos.Z - 5.0)
+            and (math.abs(endPos.X - startPos.X) < 1.0)
+            and (math.abs(endPos.Y - startPos.Y) < 1.0)
+        if not isDown then return false end
+        outHit.ImpactPoint = { X = startPos.X, Y = startPos.Y, Z = startPos.Z }
+        outHit.Location = outHit.ImpactPoint
+        outHit.PenetrationDepth = 6.5
+        outHit.Distance = 0.0
+        outHit.Time = 0.0
+        outHit.bBlockingHit = true
+        outHit.bStartPenetrating = true
+        return true
+    end
+    sendAction("recover_my_backpacks")
+    stepTick(1.0)
+    assertEq(bagRealPen._movedCount, 0, "真实起点穿透（PenetrationDepth>0 / Time=0）必须被严格拦截并留在原位")
+    assertNear(bagRealPen._loc.X, -9999.0, 0.1, "真实起点穿透被拒后背包必须保持原位 X")
+    world.traceHandler = nil
+end)
+
+runCase("L6j: BAG-01 侧倒/倒置背包在石面按原旋转一致落位，原姿态受阻时按目标扶正姿态重算净空回退", function()
+    -- 模拟真实石面 (Z=212，叠加 UE4SS bStartPenetrating=true 位域污染)：
+    -- 直立姿态下背包底部距原点 30 UE（需 dest.Z >= 242），侧倒姿态下底部距原点 12 UE（需 dest.Z >= 224）。
+    world.lods = {}
+    world.gs.LODActorManagerComponent.LODActors = world.lods
+    world.traceHandler = function(_worldCtx, startPos, endPos, outHit)
+        local isDown = (endPos.Z < startPos.Z - 5.0)
+            and (math.abs(endPos.X - startPos.X) < 1.0)
+            and (math.abs(endPos.Y - startPos.Y) < 1.0)
+        if not isDown then return false end
+        local floorZ = 212.0
+        local distZ = math.max(0.0, startPos.Z - floorZ)
+        outHit.ImpactPoint = { X = startPos.X, Y = startPos.Y, Z = floorZ }
+        outHit.Location = outHit.ImpactPoint
+        outHit.PenetrationDepth = 0.0
+        outHit.Distance = distZ
+        outHit.Time = distZ / math.max(1.0, startPos.Z - endPos.Z)
+        outHit.bBlockingHit = true
+        outHit.bStartPenetrating = true
+        return true
+    end
+
+    local function stoneCollisionCheck(dest, rot, rejectTilted)
+        local isTilted = rot and (math.abs(rot.Pitch or 0) > 45.0 or math.abs(rot.Roll or 0) > 45.0)
+        if isTilted and rejectTilted then return false end
+        local bottomDrop = isTilted and 12.0 or 30.0
+        return (dest.Z - bottomDrop) >= 212.0
+    end
+
+    -- 1) 直立包：Z=248 一次成功
+    local uprightCalls = 0
+    local bagUpright = makeLootBag({
+        id = "StoneUpright", bagType = 1, itemCount = 3,
+        ownerGuid = { A = 1, B = 2, C = 3, D = 4 }, ownerName = "HostAlice",
+        x = -10000, y = 5000, z = 40,
+        rot = { Pitch = 0, Yaw = 0, Roll = 0 },
+        onTeleportTo = function(self, dest, rot)
+            uprightCalls = uprightCalls + 1
+            if not stoneCollisionCheck(dest, rot, false) then return false end
+            self._loc = { X = dest.X, Y = dest.Y, Z = dest.Z }
+            self._rot = { Pitch = rot.Pitch, Yaw = rot.Yaw, Roll = rot.Roll }
+            self._movedCount = self._movedCount + 1
+            return true
+        end,
+    })
+    bagUpright.GetActorBounds = function(self, _onlyCol, oOut, eOut)
+        oOut.X, oOut.Y, oOut.Z = self._loc.X, self._loc.Y, self._loc.Z
+        eOut.X, eOut.Y, eOut.Z = 24.0, 18.0, 30.0
+    end
+    world.loadedBags = { bagUpright }
+    sendAction("recover_my_backpacks")
+    stepTick(1.0)
+    assertEq(bagUpright._movedCount, 1, "同一石面：直立包应成功落位")
+    assertEq(uprightCalls, 1, "同一石面：直立包应一次成功")
+    assertNear(bagUpright._loc.Z, 248.0, 0.1, "直立包应落于 212 + 30 + 6 = 248 UE")
+
+    -- 2) 侧倒包（Pitch=90）：优先保留原旋转 origRot，使 12+6=18 UE 净空与落位姿态完全一致，在 Z=230 一次成功！
+    local sidewaysCalls = 0
+    local bagSideways = makeLootBag({
+        id = "StoneSideways", bagType = 1, itemCount = 3,
+        ownerGuid = { A = 1, B = 2, C = 3, D = 4 }, ownerName = "HostAlice",
+        x = -11000, y = 6000, z = 40,
+        rot = { Pitch = 90, Yaw = 35, Roll = 0 },
+        onTeleportTo = function(self, dest, rot)
+            sidewaysCalls = sidewaysCalls + 1
+            if not stoneCollisionCheck(dest, rot, false) then return false end
+            self._loc = { X = dest.X, Y = dest.Y, Z = dest.Z }
+            self._rot = { Pitch = rot.Pitch, Yaw = rot.Yaw, Roll = rot.Roll }
+            self._movedCount = self._movedCount + 1
+            return true
+        end,
+    })
+    bagSideways.GetActorBounds = function(self, _onlyCol, oOut, eOut)
+        oOut.X, oOut.Y, oOut.Z = self._loc.X, self._loc.Y, self._loc.Z
+        eOut.X, eOut.Y, eOut.Z = 30.0, 18.0, 12.0
+    end
+    world.loadedBags = { bagSideways }
+    sendAction("recover_my_backpacks")
+    stepTick(1.0)
+    assertEq(bagSideways._movedCount, 1, "同一石面：侧倒包保留原旋转应成功落位（不再 21 点全拒）")
+    assertEq(sidewaysCalls, 1, "侧倒包姿态与净空一致时应一次成功")
+    assertNear(bagSideways._loc.X, 1095.0, 0.1, "侧倒包应落在正前方 95 UE")
+    assertNear(bagSideways._loc.Z, 230.0, 0.1, "侧倒包原旋转落位高度应为 212 + 12 + 6 = 230 UE")
+    assertNear(bagSideways._rot.Pitch, 90.0, 0.1, "侧倒包首次落位应保留原 Pitch=90")
+    assertNear(bagSideways._rot.Yaw, 35.0, 0.1, "侧倒包首次落位应保留原 Yaw=35")
+
+    -- 3) 侧倒包遇狭窄地形原旋转被拒时，自动按沿局部 Up 轴反投影计算的扶正净空 (30+6=36 -> Z=248) 摆正落位
+    local bagNarrowFallback = makeLootBag({
+        id = "StoneSidewaysFallbackUpright", bagType = 1, itemCount = 2,
+        ownerGuid = { A = 1, B = 2, C = 3, D = 4 }, ownerName = "HostAlice",
+        x = -11500, y = 6500, z = 40,
+        rot = { Pitch = 90, Yaw = 0, Roll = 0 },
+        onTeleportTo = function(self, dest, rot)
+            if not stoneCollisionCheck(dest, rot, true) then return false end
+            self._loc = { X = dest.X, Y = dest.Y, Z = dest.Z }
+            self._rot = { Pitch = rot.Pitch, Yaw = rot.Yaw, Roll = rot.Roll }
+            self._movedCount = self._movedCount + 1
+            return true
+        end,
+    })
+    bagNarrowFallback.GetActorBounds = function(self, _onlyCol, oOut, eOut)
+        oOut.X, oOut.Y, oOut.Z = self._loc.X, self._loc.Y, self._loc.Z
+        eOut.X, eOut.Y, eOut.Z = 30.0, 18.0, 12.0
+    end
+    world.loadedBags = { bagNarrowFallback }
+    sendAction("recover_my_backpacks")
+    stepTick(1.0)
+    assertEq(bagNarrowFallback._movedCount, 1, "侧倒原姿态受阻时应按目标扶正姿态净空回退成功")
+    assertNear(bagNarrowFallback._loc.Z, 248.0, 0.1, "回退扶正落位高度应为 212 + 30 + 6 = 248 UE")
+    assertNear(bagNarrowFallback._rot.Pitch, 0.0, 0.1, "回退扶正后 Pitch 应为 0")
+
+    -- 4) 倒置偏心锚点包（Pitch=180，中心偏移 +10，半高 20 -> 扶正底部落差 30）原姿态受阻时扶正回退同样精确抬至 248 UE
+    local bagUpsideDown = makeLootBag({
+        id = "StoneUpsideDownOffset", bagType = 1, itemCount = 2,
+        ownerGuid = { A = 1, B = 2, C = 3, D = 4 }, ownerName = "HostAlice",
+        x = -11800, y = 6800, z = 40,
+        rot = { Pitch = 180, Yaw = 0, Roll = 0 },
+        onTeleportTo = function(self, dest, rot)
+            if not stoneCollisionCheck(dest, rot, true) then return false end
+            self._loc = { X = dest.X, Y = dest.Y, Z = dest.Z }
+            self._rot = { Pitch = rot.Pitch, Yaw = rot.Yaw, Roll = rot.Roll }
+            self._movedCount = self._movedCount + 1
+            return true
+        end,
+    })
+    bagUpsideDown.GetActorBounds = function(self, _onlyCol, oOut, eOut)
+        oOut.X, oOut.Y, oOut.Z = self._loc.X, self._loc.Y, self._loc.Z + 10.0
+        eOut.X, eOut.Y, eOut.Z = 12.0, 12.0, 20.0
+    end
+    world.loadedBags = { bagUpsideDown }
+    sendAction("recover_my_backpacks")
+    stepTick(1.0)
+    assertEq(bagUpsideDown._movedCount, 1, "倒置偏心包原姿态受阻时应按目标扶正净空回退成功")
+    assertNear(bagUpsideDown._loc.Z, 248.0, 0.1, "倒置偏心包扶正高度应精确为 212 + 30 + 6 = 248 UE")
+
+    -- 5) 所有姿态均无可用落点时仍严格拒绝且绝不硬放
+    local bagNoSpot = makeLootBag({
+        id = "StoneNoSpot", bagType = 1, itemCount = 2,
+        ownerGuid = { A = 1, B = 2, C = 3, D = 4 }, ownerName = "HostAlice",
+        x = -12345, y = 6789, z = 55,
+        rot = { Pitch = 90, Yaw = 0, Roll = 0 },
+        rejectTeleportTo = true,
+    })
+    bagNoSpot.GetActorBounds = function(self, _onlyCol, oOut, eOut)
+        oOut.X, oOut.Y, oOut.Z = self._loc.X, self._loc.Y, self._loc.Z
+        eOut.X, eOut.Y, eOut.Z = 30.0, 18.0, 12.0
+    end
+    world.loadedBags = { bagNoSpot }
+    sendAction("recover_my_backpacks")
+    stepTick(1.0)
+    assertEq(bagNoSpot._movedCount, 0, "无可用落点时侧倒包仍必须严格拒绝")
+    assertEq(bagNoSpot._usedFallbackSetLoc, false, "严禁降级无碰撞硬放")
+    assertNear(bagNoSpot._loc.X, -12345.0, 0.1, "拒绝后应保持原位")
+    world.traceHandler = nil
 end)
 
 runCase("L7: 房主本人无掉落背包但世界存在队友背包时的清晰引导提示", function()
@@ -2990,7 +3716,7 @@ runCase("L35: 暂停菜单在线切换难度（中等 ↔ 简易 ↔ 哇哦）�
     assertNear(hardCdo.EnemyDamageMultiplier, 1.50, 0.0001, "哇哦难度怪物倍率保持原版 1.50 * 1.0 = 1.50x")
 end)
 
-runCase("L36: 联机客机房主权威收口（严禁写本地伤害/秒建/死亡 CDO，仅同步免费制作与解锁配方并离图还原）", function()
+runCase("L36: CRAFT-01A 双向 v2 确认协议、延迟生效待同步、旧候选版本边界与按发起玩家隔离裁决（ADR-0001）", function()
     local clientCdo = makeUObject(
         "BP_NormalModeSettings_C",
         "BP_NormalModeSettings_C /Game/Blueprints/GameModes/BP_NormalModeSettings.Default__BP_NormalModeSettings_C_L36",
@@ -3005,31 +3731,534 @@ runCase("L36: 联机客机房主权威收口（严禁写本地伤害/秒建/死�
             ItemDurabilityPenaltyOnDeathPercentage = 0.10,
         }
     )
-    buildWorld({ worldTag = "T36_ClientAuthority", isHost = false, gms = clientCdo })
-    writeJsonFile(modDataDir .. "\\config.json", {
+
+    local function makeCallableUFunc(fn)
+        -- 模拟 UE4SS 4.x UFunction userdata（type() 非 "function" 但支持 __call），防止回归 type(...) == "function" 陷阱
+        return setmetatable({}, { __call = function(_, ...) return fn(...) end })
+    end
+
+    local _, _, hostPawn36, clientAPawn36 = buildWorld({ worldTag = "T36_ClientAuthority", isHost = false, gms = clientCdo })
+    local clientBPawn36, clientBPs36 = makePlayer({
+        name = "TeammateCharlie",
+        guid = { A = 11, B = 12, C = 13, D = 14 },
+        x = 8500, y = 8500, z = 500,
+    })
+    table.insert(world.teammates, clientBPawn36)
+    table.insert(world.gs.PlayerArray, clientBPs36)
+
+    local sentPrefCodes = {}
+    local clientAPcLocal = makeUObject("SurvivalPlayerController", "PC_ClientBob_L36", {
+        Pawn = clientAPawn36,
+        PlayerState = world.mateBPs,
+        IsLocalPlayerController = makeCallableUFunc(function() return true end),
+        ServerUpdateConnectionGroupIndex = makeCallableUFunc(function(_self, connId, grpIdx)
+            table.insert(sentPrefCodes, { id = connId, grp = grpIdx })
+        end),
+    })
+    local hostPcLocal = makeUObject("SurvivalPlayerController", "PC_HostAlice_L36", {
+        Pawn = hostPawn36,
+        PlayerState = world.hostPs,
+        IsLocalPlayerController = makeCallableUFunc(function() return true end),
+    })
+    local pcClientAOnHost = makeUObject("SurvivalPlayerController", "PC_ClientA_OnHost_L36", {
+        Pawn = clientAPawn36,
+        PlayerState = world.mateBPs,
+        IsLocalPlayerController = makeCallableUFunc(function() return false end),
+    })
+
+    local prefHook = capturedHooks["/Script/Maine.SurvivalPlayerController:ServerUpdateConnectionGroupIndex"]
+    local craftHook = capturedHooks["/Script/Maine.InventoryComponent:ServerCraftRecipe"]
+    local repairHook = capturedHooks["/Script/Maine.SurvivalPlayerCharacter:ServerRepairItem"]
+    local leaveHook = capturedHooks["/Script/Maine.SurvivalGameState:MulticastNotifyPlayerLeave"]
+    assertTrue(prefHook ~= nil and craftHook ~= nil and repairHook ~= nil and leaveHook ~= nil,
+        "必须注册客机偏好、制作/修理裁决与玩家离房 Hook")
+
+    local function runHostTick(hostCfg, dt)
+        world.isHost = true
+        world.pc = hostPcLocal
+        writeJsonFile(modDataDir .. "\\config.json", hostCfg)
+        stepTick(dt or 1.0)
+    end
+    local function runClientATick(clientCfg, dt)
+        world.isHost = false
+        world.pc = clientAPcLocal
+        writeJsonFile(modDataDir .. "\\config.json", clientCfg)
+        stepTick(dt or 1.0)
+    end
+
+    -- 1) 原版房主未装兼容 Mod（PlayerArray 无魔数 Score）：7 项字段维持原版且零发包
+    runClientATick({
         damageEnabled = true, playerDamageMultiplier = 5.0, enemyDamageMultiplier = 2.0,
         instantBuildEnabled = true, freeCraftEnabled = true, unlockAllRecipes = true,
+        teamFreeCraftEnabled = true, teamUnlockAllRecipes = true,
         keepInventoryOnDeath = true, noDeathDurabilityPenalty = true,
     })
-    stepTick(1.0)
-
-    -- 5 个房主权威字段在客机端必须丝毫不动
     assertNear(clientCdo.PlayerDamageMultiplier, 1.0, 0.0001, "客机严禁覆写本地 PlayerDamageMultiplier")
     assertNear(clientCdo.EnemyDamageMultiplier, 1.0, 0.0001, "客机严禁覆写本地 EnemyDamageMultiplier")
     assertEq(clientCdo.bAutoCompleteBuildings, false, "客机严禁覆写本地 bAutoCompleteBuildings")
     assertEq(clientCdo.DeathBehavior, 0, "客机严禁覆写本地 DeathBehavior")
     assertNear(clientCdo.ItemDurabilityPenaltyOnDeathPercentage, 0.10, 0.0001, "客机严禁覆写本地死亡耐久惩罚")
+    assertEq(clientCdo.bRecipesRequireIngredients, true, "原版房主未装兼容 Mod 时，客机免费制作必须维持原版规则")
+    assertEq(clientCdo.bUnlockAllRecipes, false, "原版房主未装兼容 Mod 时，客机解锁配方必须维持原版规则")
+    assertEq(#sentPrefCodes, 0, "加入原版房主时严禁发送客机偏好 RPC")
+    local stVanilla = readJsonFile(modDataDir .. "\\status.json")
+    assertEq(stVanilla.hostCraftSynced, false, "加入原版房主时 hostCraftSynced 应为 false")
+    assertEq(stVanilla.clientFreeCraftConfirmed, false, "原版房主下 clientFreeCraftConfirmed 应为 false")
+    assertEq(stVanilla.clientFreeCraftPending, false, "原版房主下 clientFreeCraftPending 应为 false")
 
-    -- 2 个客户端制作 UI 标志允许在客机同步生效，且离图时精确还原
-    assertEq(clientCdo.bRecipesRequireIngredients, false, "客机免费制作本地 UI 标志应正常生效")
-    assertEq(clientCdo.bUnlockAllRecipes, true, "客机解锁配方本地 UI 标志应正常生效")
+    -- 2) CRAFT-01A 版本边界：上一轮旧候选房主仅广播 7104000..7104003 且无客机确认槽 -> 绝不识别为支持个人免费制作
+    world.hostPs.Score = 7104000.0
+    world.mateBPs.Score = 0.0
+    runClientATick({ freeCraftEnabled = true, unlockAllRecipes = false, teamFreeCraftEnabled = false, teamUnlockAllRecipes = false })
+    assertEq(clientCdo.bRecipesRequireIngredients, true, "面对上一轮旧候选房主(7104000)，新客机严禁提前点亮个人免费制作")
+    assertEq(#sentPrefCodes, 0, "面对上一轮旧候选房主，新客机不得发送个人偏好 RPC")
+    local stLegacyHost = readJsonFile(modDataDir .. "\\status.json")
+    assertEq(stLegacyHost.hostCraftSynced, false, "上一轮旧候选房主不得被识别为兼容个人免费制作")
+    assertEq(stLegacyHost.liveFreeCraft, false, "上一轮旧候选房主下 liveFreeCraft 必须为 false")
+
+    world.hostPs.Score = 7104001.0
+    runClientATick({ freeCraftEnabled = true, unlockAllRecipes = false, teamFreeCraftEnabled = false, teamUnlockAllRecipes = false })
+    assertEq(clientCdo.bRecipesRequireIngredients, true, "面对上一轮旧候选房主(7104001)同样保持原版不误认兼容")
+    assertEq(#sentPrefCodes, 0, "面对上一轮旧候选房主(7104001)不得发送个人偏好 RPC")
+
+    -- 3) CRAFT-01A 核心复现：同版 v2 房主全队关闭；客机开启个人开关后延迟房主处理 -> 必须显示待同步且不提前点亮！
+    local hostOffCfg = {
+        freeCraftEnabled = false, unlockAllRecipes = false,
+        teamFreeCraftEnabled = false, teamUnlockAllRecipes = false,
+    }
+    runHostTick(hostOffCfg)
+    assertTrue(world.hostPs.Score >= 10485760.0 and world.hostPs.Score <= 11534335.0,
+        "v2 房主应向真房主 Score 写入 0xA00000 段房主信标")
+    assertTrue(world.mateBPs.Score >= 11534336.0 and world.mateBPs.Score <= 12582911.0,
+        "v2 房主应向客机 A Score 写入 0xB00000 段客机确认槽")
+    assertTrue(clientBPs36.Score >= 11534336.0 and clientBPs36.Score <= 12582911.0,
+        "v2 房主应向客机 B Score 写入 0xB00000 段客机确认槽")
+
+    -- 客机 A 先以个人关闭入房 -> 已确认原版，0 发包
+    runClientATick({ freeCraftEnabled = false, unlockAllRecipes = false, teamFreeCraftEnabled = false, teamUnlockAllRecipes = false })
+    local stClientInit = readJsonFile(modDataDir .. "\\status.json")
+    assertEq(stClientInit.hostCraftSynced, true, "v2 同版房主应被客机确认为兼容")
+    assertEq(stClientInit.hostFreeCraft, false, "房主全队关闭时 hostFreeCraft 应为 false")
+    assertEq(stClientInit.liveFreeCraft, false, "个人未勾时 liveFreeCraft 应为 false")
+    assertEq(stClientInit.clientFreeCraftConfirmed, false, "个人未勾时 clientFreeCraftConfirmed 应为 false")
+    assertEq(stClientInit.clientFreeCraftPending, false, "个人未勾且房主未开时 clientFreeCraftPending 应为 false")
+    assertEq(#sentPrefCodes, 0, "个人开关与房主一致时无需发送偏好 RPC")
+
+    -- 客机 A 勾选个人免费制作，但延迟房主处理 RPC
+    runClientATick({ freeCraftEnabled = true, unlockAllRecipes = false, teamFreeCraftEnabled = false, teamUnlockAllRecipes = false })
+    assertEq(#sentPrefCodes, 1, "客机勾选个人免费制作后应立即发送 1 次 v2 偏好 RPC")
+    assertTrue(sentPrefCodes[1].id >= 12582912 and sentPrefCodes[1].id <= 13631487, "偏好 RPC 应使用 0xC00000 段 v2 编码")
+    assertEq(sentPrefCodes[1].grp, 0, "GroupIndex 应固定传 0")
+    assertEq(clientCdo.bRecipesRequireIngredients, true, "房主尚未确认前，客机本地制作不得提前点亮")
+    local stPendingOn = readJsonFile(modDataDir .. "\\status.json")
+    assertEq(stPendingOn.hostCraftSynced, true, "等待确认期间仍保持 hostCraftSynced=true")
+    assertEq(stPendingOn.liveFreeCraft, false, "房主未确认前 liveFreeCraft 必须为 false")
+    assertEq(stPendingOn.clientFreeCraftConfirmed, false, "房主未确认前 clientFreeCraftConfirmed 必须为 false")
+    assertEq(stPendingOn.clientFreeCraftPending, true, "房主未确认前 clientFreeCraftPending 必须为 true（显示待同步）")
+
+    -- 房主在未收到偏好 RPC 前仍严格要求材料
+    world.isHost = true
+    world.pc = hostPcLocal
+    craftHook.pre({ get = function() return clientAPawn36.InventoryComponent end })
+    assertEq(clientCdo.bRecipesRequireIngredients, true, "房主尚未处理客机偏好前，制作裁决必须仍要求材料")
+    craftHook.post({ get = function() return clientAPawn36.InventoryComponent end })
+
+    -- 超过退避重传窗口（2.0s）仍未确认时应自动补发 1 次
+    runClientATick({ freeCraftEnabled = true, unlockAllRecipes = false, teamFreeCraftEnabled = false, teamUnlockAllRecipes = false }, 2.0)
+    assertEq(#sentPrefCodes, 2, "延迟超 1.8s 未获房主确认时应自动退避重传偏好 RPC")
+    assertEq(sentPrefCodes[2].id, sentPrefCodes[1].id, "同一待同步状态的重传应携带相同编码与序号")
+
+    -- 4) 房主处理客机 A 的偏好 RPC -> 立即写回客机 A 确认槽并放行客机 A 缺料制作，且不影响客机 B 与房主
+    runHostTick(hostOffCfg)
+    local netUpdatesBeforeAck = world.mateBPs._netUpdates
+    prefHook.pre({ get = function() return pcClientAOnHost end }, { get = function() return sentPrefCodes[2].id end })
+    assertTrue(world.mateBPs._netUpdates > netUpdatesBeforeAck, "房主收到偏好后应立即写回确认槽并 ForceNetUpdate")
+
+    craftHook.pre({ get = function() return clientAPawn36.InventoryComponent end })
+    assertEq(clientCdo.bRecipesRequireIngredients, false, "房主确认后，缺料客机 A 制作必须放行无材料")
+    assertEq(clientCdo.bUnlockAllRecipes, false, "客机 A 未开全配方时不得误开 bUnlockAllRecipes")
+    craftHook.post({ get = function() return clientAPawn36.InventoryComponent end })
+    assertEq(clientCdo.bRecipesRequireIngredients, true, "客机 A 制作 Post-Hook 必须立刻还原房主 bRecipesRequireIngredients=true")
+
+    repairHook.pre({ get = function() return clientAPawn36 end })
+    assertEq(clientCdo.bRecipesRequireIngredients, false, "客机 A 修理装备同样应享个人免费")
+    repairHook.post({ get = function() return clientAPawn36 end })
+    assertEq(clientCdo.bRecipesRequireIngredients, true, "客机 A 修理完毕后应立刻还原")
+
+    craftHook.pre({ get = function() return clientBPawn36.InventoryComponent end })
+    assertEq(clientCdo.bRecipesRequireIngredients, true, "未开启个人开关的客机 B 必须继续按原版材料规则")
+    craftHook.post({ get = function() return clientBPawn36.InventoryComponent end })
+
+    craftHook.pre({ get = function() return hostPawn36.InventoryComponent end })
+    assertEq(clientCdo.bRecipesRequireIngredients, true, "全队与个人均关闭时房主本人必须继续按原版材料规则")
+    craftHook.post({ get = function() return hostPawn36.InventoryComponent end })
+
+    -- 客机 A 收到房主确认槽 -> 此时才正式点亮并清除待同步，且后续稳态不再重复发包
+    runClientATick({ freeCraftEnabled = true, unlockAllRecipes = false, teamFreeCraftEnabled = false, teamUnlockAllRecipes = false })
+    assertEq(clientCdo.bRecipesRequireIngredients, false, "收到房主确认后，客机 A 本地工作台应点亮免费制作")
+    local stConfirmedOn = readJsonFile(modDataDir .. "\\status.json")
+    assertEq(stConfirmedOn.liveFreeCraft, true, "收到房主确认后 liveFreeCraft 应为 true")
+    assertEq(stConfirmedOn.clientFreeCraftConfirmed, true, "收到房主确认后 clientFreeCraftConfirmed 应为 true")
+    assertEq(stConfirmedOn.clientFreeCraftPending, false, "收到房主确认后 clientFreeCraftPending 应为 false")
+
+    runClientATick({ freeCraftEnabled = true, unlockAllRecipes = false, teamFreeCraftEnabled = false, teamUnlockAllRecipes = false }, 5.0)
+    assertEq(#sentPrefCodes, 2, "房主确认收敛后稳态期间不得无谓重发偏好 RPC")
+
+    -- 5) 客机 A 关闭个人开关并延迟房主处理 -> 同样等待房主确认（待同步关闭中），房主处理后彻底恢复材料要求
+    runClientATick({ freeCraftEnabled = false, unlockAllRecipes = false, teamFreeCraftEnabled = false, teamUnlockAllRecipes = false })
+    assertEq(#sentPrefCodes, 3, "客机关闭个人开关后应立即发送 v2 关闭 RPC")
+    assertEq(clientCdo.bRecipesRequireIngredients, true, "客机关闭个人开关后本地不应继续点亮免费制作")
+    local stPendingOff = readJsonFile(modDataDir .. "\\status.json")
+    assertEq(stPendingOff.liveFreeCraft, false, "关闭待同步期间 liveFreeCraft 应为 false")
+    assertEq(stPendingOff.clientFreeCraftConfirmed, true, "房主尚未处理关闭前 clientFreeCraftConfirmed 仍反映房主当前态 true")
+    assertEq(stPendingOff.clientFreeCraftPending, true, "房主尚未处理关闭前 clientFreeCraftPending 必须为 true")
+
+    world.isHost = true
+    world.pc = hostPcLocal
+    prefHook.pre({ get = function() return pcClientAOnHost end }, { get = function() return sentPrefCodes[3].id end })
+    craftHook.pre({ get = function() return clientAPawn36.InventoryComponent end })
+    assertEq(clientCdo.bRecipesRequireIngredients, true, "房主确认关闭后，客机 A 必须立即恢复材料要求")
+    craftHook.post({ get = function() return clientAPawn36.InventoryComponent end })
+
+    runClientATick({ freeCraftEnabled = false, unlockAllRecipes = false, teamFreeCraftEnabled = false, teamUnlockAllRecipes = false })
+    local stConfirmedOff = readJsonFile(modDataDir .. "\\status.json")
+    assertEq(stConfirmedOff.liveFreeCraft, false, "房主确认关闭后 liveFreeCraft 应为 false")
+    assertEq(stConfirmedOff.clientFreeCraftConfirmed, false, "房主确认关闭后 clientFreeCraftConfirmed 应为 false")
+    assertEq(stConfirmedOff.clientFreeCraftPending, false, "房主确认关闭后 clientFreeCraftPending 应为 false")
+
+    -- 6) 房主仅开个人 vs 全队开关同步与离图清理
+    runHostTick({ freeCraftEnabled = true, unlockAllRecipes = false, teamFreeCraftEnabled = false, teamUnlockAllRecipes = false })
+    assertEq(clientCdo.bRecipesRequireIngredients, false, "房主仅开个人开关时房主本地 UI 应点亮")
+    craftHook.pre({ get = function() return clientBPawn36.InventoryComponent end })
+    assertEq(clientCdo.bRecipesRequireIngredients, true, "房主仅开个人开关时，未开启的客机 B 仍须按原版材料规则")
+    craftHook.post({ get = function() return clientBPawn36.InventoryComponent end })
+    assertEq(clientCdo.bRecipesRequireIngredients, false, "客机 B 制作结束后应恢复房主本地 UI 的个人状态")
+
+    runHostTick({ freeCraftEnabled = false, unlockAllRecipes = false, teamFreeCraftEnabled = true, teamUnlockAllRecipes = true })
+    craftHook.pre({ get = function() return clientBPawn36.InventoryComponent end })
+    assertEq(clientCdo.bRecipesRequireIngredients, false, "房主全队开启时所有队友均享免费制作")
+    assertEq(clientCdo.bUnlockAllRecipes, true, "房主全队开启时所有队友均享全配方解锁")
+    craftHook.post({ get = function() return clientBPawn36.InventoryComponent end })
+
+    runClientATick({ freeCraftEnabled = false, unlockAllRecipes = false, teamFreeCraftEnabled = false, teamUnlockAllRecipes = false })
+    assertEq(clientCdo.bRecipesRequireIngredients, false, "房主全队双开时个人未勾的客机 A 也应自动生效免费制作")
+    assertEq(clientCdo.bUnlockAllRecipes, true, "房主全队双开时个人未勾的客机 A 也应自动生效解锁全配方")
+    local stTeamOn = readJsonFile(modDataDir .. "\\status.json")
+    assertEq(stTeamOn.hostFreeCraft, true, "全队开启时 hostFreeCraft 应为 true")
+    assertEq(stTeamOn.hostUnlockAllRecipes, true, "全队开启时 hostUnlockAllRecipes 应为 true")
+
+    runHostTick(hostOffCfg)
+    runClientATick({ freeCraftEnabled = false, unlockAllRecipes = false, teamFreeCraftEnabled = false, teamUnlockAllRecipes = false })
+    assertEq(clientCdo.bRecipesRequireIngredients, true, "房主关闭全队开关后，个人未勾的客机必须立即还原 true")
+    assertEq(clientCdo.bUnlockAllRecipes, false, "房主关闭全队开关后，个人未勾的客机必须立即还原 false")
+
+    -- 房主离图还原：必须同时清空房主与全部客机 PlayerState.Score 为 0.0
+    runHostTick(hostOffCfg)
+    local savedHostPs = world.hostPs
+    local savedClientAPs = world.mateBPs
+    local savedClientBPs = clientBPs36
+    world.inWorld = false
+    stepTick(1.0)
+    assertNear(savedHostPs.Score, 0.0, 0.01, "房主退回主菜单时必须将房主 PlayerState.Score 还原为 0.0")
+    assertNear(savedClientAPs.Score, 0.0, 0.01, "房主退回主菜单时必须将客机 A PlayerState.Score 还原为 0.0")
+    assertNear(savedClientBPs.Score, 0.0, 0.01, "房主退回主菜单时必须将客机 B PlayerState.Score 还原为 0.0")
+end)
+
+runCase("L36b: CRAFT-02 发送端与接收端双重房主核验（仅队友残留旧值/伪造信标绝不误认，真房主就绪后仅跟随真房主）", function()
+    local cdo36b = makeUObject(
+        "BP_NormalModeSettings_C",
+        "BP_NormalModeSettings_C /Game/Blueprints/GameModes/BP_NormalModeSettings.Default__BP_NormalModeSettings_C_L36b",
+        {
+            GameDifficulty = 1,
+            PlayerDamageMultiplier = 1.0,
+            EnemyDamageMultiplier = 1.0,
+            bAutoCompleteBuildings = false,
+            bRecipesRequireIngredients = true,
+            bUnlockAllRecipes = false,
+            DeathBehavior = 0,
+            ItemDurabilityPenaltyOnDeathPercentage = 0.10,
+        }
+    )
+
+    local function makeCallableUFunc(fn)
+        return setmetatable({}, { __call = function(_, ...) return fn(...) end })
+    end
+
+    -- 1) 发送端：房主本地 PlayerState 暂缺且队友排第一时，绝不写入队友 Score
+    local _, _, hostPawn36b, mateBPawn36b = buildWorld({ worldTag = "T36b_HostVerify", isHost = true, gms = cdo36b })
+    local realHostPs = world.hostPs
+    local mateBPs = world.mateBPs
+    local mateCPawn36b, mateCPs36b = makePlayer({
+        name = "TeammateDave",
+        guid = { A = 21, B = 22, C = 23, D = 24 },
+        x = 7000, y = 7000, z = 500,
+    })
+    table.insert(world.teammates, mateCPawn36b)
+    world.gs.PlayerArray = { mateBPs, realHostPs, mateCPs36b }
+    world.pc.PlayerState = nil
+    hostPawn36b.PlayerState = nil
+    writeJsonFile(modDataDir .. "\\config.json", {
+        freeCraftEnabled = false, unlockAllRecipes = false,
+        teamFreeCraftEnabled = true, teamUnlockAllRecipes = false,
+    })
+    stepTick(1.0)
+    assertNear(mateBPs.Score, 0.0, 0.01, "房主状态暂缺且队友排第一时，严禁写入队友 Score")
+    assertNear(realHostPs.Score, 0.0, 0.01, "房主状态暂缺时应等待就绪，不误写任何玩家")
+
+    -- 2) 房主端若错返远端客机控制器（IsLocalPlayerController 为 UFunction userdata 返回 false），同样绝不写入队友
+    world.pc = makeUObject("SurvivalPlayerController", "PC_RemoteGuest_L36b", {
+        Pawn = mateBPawn36b,
+        PlayerState = mateBPs,
+        IsLocalPlayerController = makeCallableUFunc(function() return false end),
+    })
+    stepTick(1.0)
+    assertNear(mateBPs.Score, 0.0, 0.01, "远端客机控制器排第一时严禁写入队友 Score")
+
+    -- 3) CRAFT-02 接收端精确复现：
+    --    先借一次独立房主视角给队友 mateBPs 生成一枚合法的 v2 房主信标（模拟队友残留上一轮同步值），
+    --    再回到真房主无信号(0.0)、客机 Dave(mateCPs36b)无信号(0.0)、仅队友 Bob(mateBPs)残留同步值的场景！
+    world.isHost = true
+    world.pc = makeUObject("SurvivalPlayerController", "PC_TempMateHost_L36b", {
+        Pawn = mateBPawn36b,
+        PlayerState = mateBPs,
+        IsLocalPlayerController = makeCallableUFunc(function() return true end),
+    })
+    writeJsonFile(modDataDir .. "\\config.json", {
+        freeCraftEnabled = false, unlockAllRecipes = false,
+        teamFreeCraftEnabled = true, teamUnlockAllRecipes = true,
+    })
+    stepTick(1.0)
+    local staleMateV2Beacon = mateBPs.Score
+    assertTrue(staleMateV2Beacon >= 10485760.0 and staleMateV2Beacon <= 11534335.0, "应构造出真实的队友残留 v2 房主信标")
+
+    -- 清除真房主与客机 Dave 的信号，仅保留队友 Bob 的残留值
+    realHostPs.Score = 0.0
+    mateCPs36b.Score = 0.0
+    mateBPs.Score = staleMateV2Beacon
+    local daveSentRpcs = {}
+    local davePc = makeUObject("SurvivalPlayerController", "PC_ClientDave_L36b", {
+        Pawn = mateCPawn36b,
+        PlayerState = mateCPs36b,
+        IsLocalPlayerController = makeCallableUFunc(function() return true end),
+        ServerUpdateConnectionGroupIndex = makeCallableUFunc(function(_self, connId, grpIdx)
+            table.insert(daveSentRpcs, { id = connId, grp = grpIdx })
+        end),
+    })
+    world.isHost = false
+    world.pc = davePc
+    writeJsonFile(modDataDir .. "\\config.json", {
+        freeCraftEnabled = true, unlockAllRecipes = true,
+        teamFreeCraftEnabled = false, teamUnlockAllRecipes = false,
+    })
+    stepTick(1.0)
+    local stStaleV2 = readJsonFile(modDataDir .. "\\status.json")
+    assertEq(stStaleV2.hostCraftSynced, false, "仅队友残留 v2 同步值、真房主无信号时，客机绝不可标为 hostCraftSynced=true")
+    assertEq(stStaleV2.hostFreeCraft, false, "仅队友残留 v2 同步值时，绝不可误报房主开了全队免费制作")
+    assertEq(stStaleV2.liveFreeCraft, false, "仅队友残留 v2 同步值时，客机绝不可点亮免费制作")
+    assertEq(cdo36b.bRecipesRequireIngredients, true, "仅队友残留 v2 同步值时，必须保持原版材料规则")
+    assertEq(#daveSentRpcs, 0, "仅队友残留 v2 同步值时，客机严禁上报个人偏好 RPC")
+
+    -- 同场景换成旧版 7104001.0 残留值，同样严格拒绝
+    mateBPs.Score = 7104001.0
+    stepTick(1.0)
+    local stStaleLegacy = readJsonFile(modDataDir .. "\\status.json")
+    assertEq(stStaleLegacy.hostCraftSynced, false, "仅队友残留旧版 7104001 时必须拒绝同步")
+    assertEq(stStaleLegacy.liveFreeCraft, false, "仅队友残留旧版 7104001 时绝不点亮")
+    assertEq(#daveSentRpcs, 0, "仅队友残留旧版 7104001 时绝不上报 RPC")
+
+    -- 4) 真房主就绪并发布（全队关闭）：房主写真房主信标与全部客机确认槽，并覆写队友残留值
+    world.isHost = true
+    world.pc = makeUObject("SurvivalPlayerController", "PC_RealHost_L36b", {
+        Pawn = hostPawn36b,
+        PlayerState = realHostPs,
+        IsLocalPlayerController = makeCallableUFunc(function() return true end),
+    })
+    hostPawn36b.PlayerState = realHostPs
+    writeJsonFile(modDataDir .. "\\config.json", {
+        freeCraftEnabled = false, unlockAllRecipes = false,
+        teamFreeCraftEnabled = false, teamUnlockAllRecipes = false,
+    })
+    stepTick(1.0)
+    local realHostBeaconOff = realHostPs.Score
+    assertTrue(realHostBeaconOff >= 10485760.0 and realHostBeaconOff <= 11534335.0, "真房主应写入真房主信标")
+    assertTrue(mateBPs.Score >= 11534336.0 and mateBPs.Score <= 12582911.0, "真房主心跳应将队友残留旧值覆写为客机确认槽")
+    assertTrue(mateCPs36b.Score >= 11534336.0 and mateCPs36b.Score <= 12582911.0, "真房主应为客机 Dave 写入确认槽")
+
+    -- 纵深防御：即使此时人为在队友 Bob 上再次注入另一名玩家的 v2 信标，客机 Dave 也只跟随绑定 hostTag 的真房主（全队关闭）
+    mateBPs.Score = staleMateV2Beacon
+    world.isHost = false
+    world.pc = davePc
+    writeJsonFile(modDataDir .. "\\config.json", {
+        freeCraftEnabled = false, unlockAllRecipes = false,
+        teamFreeCraftEnabled = false, teamUnlockAllRecipes = false,
+    })
+    stepTick(1.0)
+    local stFollowReal = readJsonFile(modDataDir .. "\\status.json")
+    assertEq(stFollowReal.hostCraftSynced, true, "真房主就绪后客机应精确绑定真房主")
+    assertEq(stFollowReal.hostFreeCraft, false, "客机必须只跟随真房主（全队关闭），忽略队友残留的全队开启信标")
+    assertEq(stFollowReal.liveFreeCraft, false, "真房主全队关闭且客机个人关闭时 liveFreeCraft 必须为 false")
+    assertEq(cdo36b.bRecipesRequireIngredients, true, "客机本地必须保持原版材料规则")
+
+    -- 纵深防御：若真房主信标消失且有人把真房主信标复制到队友 Bob（hostTag 与 Bob 自身身份不匹配），客机同样拒绝！
+    realHostPs.Score = 0.0
+    mateBPs.Score = realHostBeaconOff
+    stepTick(1.0)
+    local stCopiedReject = readJsonFile(modDataDir .. "\\status.json")
+    assertEq(stCopiedReject.hostCraftSynced, false, "把真房主信标复制到非房主队友时，因身份指纹不匹配必须拒绝")
+    assertEq(stCopiedReject.liveFreeCraft, false, "伪造复制信标下绝不点亮")
 
     world.inWorld = false
     stepTick(1.0)
-    assertEq(clientCdo.bRecipesRequireIngredients, true, "客机退回主菜单时免费制作标志必须还原 true")
-    assertEq(clientCdo.bUnlockAllRecipes, false, "客机退回主菜单时解锁配方标志必须还原 false")
 end)
 
+runCase("L36c: CRAFT-01B 房主同房重生保留已确认客机偏好，玩家离房与真正换房时及时清理", function()
+    local cdo36c = makeUObject(
+        "BP_NormalModeSettings_C",
+        "BP_NormalModeSettings_C /Game/Blueprints/GameModes/BP_NormalModeSettings.Default__BP_NormalModeSettings_C_L36c",
+        {
+            GameDifficulty = 1,
+            PlayerDamageMultiplier = 1.0,
+            EnemyDamageMultiplier = 1.0,
+            bAutoCompleteBuildings = false,
+            bRecipesRequireIngredients = true,
+            bUnlockAllRecipes = false,
+            DeathBehavior = 0,
+            ItemDurabilityPenaltyOnDeathPercentage = 0.10,
+        }
+    )
+
+    local function makeCallableUFunc(fn)
+        return setmetatable({}, { __call = function(_, ...) return fn(...) end })
+    end
+
+    local _, _, hostPawn1, clientAPawn1 = buildWorld({ worldTag = "T36c_Room1", isHost = true, gms = cdo36c })
+    local hostPs1 = world.hostPs
+    local clientAPs1 = world.mateBPs
+    local clientBPawn1, clientBPs1 = makePlayer({
+        name = "TeammateEve",
+        guid = { A = 31, B = 32, C = 33, D = 34 },
+        x = 7600, y = 7600, z = 500,
+    })
+    table.insert(world.teammates, clientBPawn1)
+    table.insert(world.gs.PlayerArray, clientBPs1)
+
+    local hostPc1 = makeUObject("SurvivalPlayerController", "PC_Host_L36c", {
+        Pawn = hostPawn1,
+        PlayerState = hostPs1,
+        IsLocalPlayerController = makeCallableUFunc(function() return true end),
+    })
+    local sentCodes = {}
+    local clientAPcLocal = makeUObject("SurvivalPlayerController", "PC_ClientA_Local_L36c", {
+        Pawn = clientAPawn1,
+        PlayerState = clientAPs1,
+        IsLocalPlayerController = makeCallableUFunc(function() return true end),
+        ServerUpdateConnectionGroupIndex = makeCallableUFunc(function(_self, connId, grpIdx)
+            table.insert(sentCodes, { id = connId, grp = grpIdx })
+        end),
+    })
+    local clientAPcOnHost = makeUObject("SurvivalPlayerController", "PC_ClientA_OnHost_L36c", {
+        Pawn = clientAPawn1,
+        PlayerState = clientAPs1,
+        IsLocalPlayerController = makeCallableUFunc(function() return false end),
+    })
+
+    local prefHook = capturedHooks["/Script/Maine.SurvivalPlayerController:ServerUpdateConnectionGroupIndex"]
+    local craftHook = capturedHooks["/Script/Maine.InventoryComponent:ServerCraftRecipe"]
+    local leaveHook = capturedHooks["/Script/Maine.SurvivalGameState:MulticastNotifyPlayerLeave"]
+
+    -- 1) 房主在 Room1 发布全队关闭，客机 A 提交个人免费制作并由房主确认
+    world.isHost = true
+    world.pc = hostPc1
+    writeJsonFile(modDataDir .. "\\config.json", {
+        freeCraftEnabled = false, unlockAllRecipes = false,
+        teamFreeCraftEnabled = false, teamUnlockAllRecipes = false,
+    })
+    stepTick(1.0)
+
+    world.isHost = false
+    world.pc = clientAPcLocal
+    writeJsonFile(modDataDir .. "\\config.json", {
+        freeCraftEnabled = true, unlockAllRecipes = false,
+        teamFreeCraftEnabled = false, teamUnlockAllRecipes = false,
+    })
+    stepTick(1.0)
+    assertEq(#sentCodes, 1, "客机 A 应提交 1 次个人偏好 RPC")
+
+    world.isHost = true
+    world.pc = hostPc1
+    writeJsonFile(modDataDir .. "\\config.json", {
+        freeCraftEnabled = false, unlockAllRecipes = false,
+        teamFreeCraftEnabled = false, teamUnlockAllRecipes = false,
+    })
+    prefHook.pre({ get = function() return clientAPcOnHost end }, { get = function() return sentCodes[1].id end })
+    local ackScoreBeforeRespawn = clientAPs1.Score
+
+    craftHook.pre({ get = function() return clientAPawn1.InventoryComponent end })
+    assertEq(cdo36c.bRecipesRequireIngredients, false, "房主重生前，已确认的客机 A 应免材料制作")
+    craftHook.post({ get = function() return clientAPawn1.InventoryComponent end })
+
+    -- 2) CRAFT-01B 核心复现：保持同一个 GameState，让房主 Pawn 短暂失效（死亡/重生中）并跨过多轮设置轮询
+    hostPc1.Pawn = nil
+    hostPawn1._valid = false
+    stepTick(1.0)
+    stepTick(1.0)
+    stepTick(1.0)
+
+    local stDuringRespawn = readJsonFile(modDataDir .. "\\status.json")
+    assertEq(stDuringRespawn.inWorld, true, "同房房主 Pawn 暂不可用时不得误判为离图")
+    assertNear(clientAPs1.Score, ackScoreBeforeRespawn, 0.01, "同房重生期间不得清空客机 A 确认槽")
+
+    -- 房主重生过程中，客机 A 无需重传仍可免材料制作
+    craftHook.pre({ get = function() return clientAPawn1.InventoryComponent end })
+    assertEq(cdo36c.bRecipesRequireIngredients, false, "房主同房死亡重生期间，客机 A 已确认偏好不得丢失")
+    craftHook.post({ get = function() return clientAPawn1.InventoryComponent end })
+
+    -- 3) 房主在同一房间以新 Pawn 实例重生恢复：不重勾、不等定时重传，客机 A 立刻继续免材料，客机 B 仍需材料
+    local hostPawnRespawned = makeUObject("SurvivalPlayerCharacter", "Char_HostAlice_Respawned", {
+        PlayerGuid = hostPs1.PlayerGuid,
+        PlayerState = hostPs1,
+        K2_GetActorLocation = function() return { X = 1200, Y = 2200, Z = 300 } end,
+        GetActorForwardVector = function() return { X = 1, Y = 0, Z = 0 } end,
+        InventoryComponent = hostPawn1.InventoryComponent,
+    })
+    hostPc1.Pawn = hostPawnRespawned
+    world.hostPawn = hostPawnRespawned
+    stepTick(1.0)
+
+    craftHook.pre({ get = function() return clientAPawn1.InventoryComponent end })
+    assertEq(cdo36c.bRecipesRequireIngredients, false, "房主同房重生后无需偏好重传，客机 A 必须立刻继续免材料制作")
+    craftHook.post({ get = function() return clientAPawn1.InventoryComponent end })
+
+    craftHook.pre({ get = function() return clientBPawn1.InventoryComponent end })
+    assertEq(cdo36c.bRecipesRequireIngredients, true, "房主重生后未开启个人开关的客机 B 仍须按原版材料规则")
+    craftHook.post({ get = function() return clientBPawn1.InventoryComponent end })
+
+    -- 4) 客机 A 真正离房（MulticastNotifyPlayerLeave）：立即清理其偏好与同步魔数
+    leaveHook.pre({ get = function() return world.gs end }, { get = function() return clientAPs1 end })
+    assertNear(clientAPs1.Score, 0.0, 0.01, "玩家离房时应立即清空其 PlayerState.Score 同步魔数")
+    craftHook.pre({ get = function() return clientAPawn1.InventoryComponent end })
+    assertEq(cdo36c.bRecipesRequireIngredients, true, "客机 A 离房后已登记偏好必须立即清除")
+    craftHook.post({ get = function() return clientAPawn1.InventoryComponent end })
+
+    -- 5) 真正换房/切档（新的 SurvivalGameState）：绝不沿用上一房间偏好
+    prefHook.pre({ get = function() return clientAPcOnHost end }, { get = function() return sentCodes[1].id end })
+    craftHook.pre({ get = function() return clientAPawn1.InventoryComponent end })
+    assertEq(cdo36c.bRecipesRequireIngredients, false, "换房前 Room1 客机 A 偏好已重新生效")
+    craftHook.post({ get = function() return clientAPawn1.InventoryComponent end })
+
+    local oldRoomClientAPawn = clientAPawn1
+    buildWorld({ worldTag = "T36c_Room2", isHost = true, gms = cdo36c })
+    -- 故意在 Room2 中复用旧客机地址对象，验证换房时 remoteClientPrefs 已彻底清空
+    table.insert(world.gs.PlayerArray, clientAPs1)
+    stepTick(1.0)
+
+    craftHook.pre({ get = function() return oldRoomClientAPawn.InventoryComponent end })
+    assertEq(cdo36c.bRecipesRequireIngredients, true, "真正切换房间(新 GameState)后绝不可沿用旧房间客机偏好")
+    craftHook.post({ get = function() return oldRoomClientAPawn.InventoryComponent end })
+
+    world.inWorld = false
+    stepTick(1.0)
+end)
 runCase("L37: UE4SS 热重载（Ctrl+R）同进程会话基准快照双免疫（CDO 游戏模式 + GlobalItemData 堆叠）与重启自动作废", function()
     -- 1. 模拟进程 A 启动（C++ 悬浮层写出 session.json）
     os.remove(modDataDir .. "\\runtime_baselines.json")

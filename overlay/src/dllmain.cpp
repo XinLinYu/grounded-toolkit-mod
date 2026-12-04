@@ -231,6 +231,11 @@ extern "C" __declspec(dllexport) void __cdecl GroundedQoL_TestSelectAboutTab() {
     gqol::RequestSelectAboutTabForTest();
 }
 
+/// 供离线自动化回归测试读取最近一帧联机客机第 4 节渲染的状态文案（验证待同步与房主已确认显示）。
+extern "C" __declspec(dllexport) int __cdecl GroundedQoL_TestGetClientCraftStatusText(char* outBuf, int bufSize) {
+    return gqol::GetLastClientCraftStatusTextForTest(outBuf, bufSize);
+}
+
 /// 供离线自动化回归测试注入临时缓存目录状态（不联网），便于在真实渲染帧中验证顶部更新条与关于页布局。
 extern "C" __declspec(dllexport) void __cdecl GroundedQoL_TestReloadUpdateState(
     const wchar_t* dataDir, const char* currentVer, long long nowEpoch) {

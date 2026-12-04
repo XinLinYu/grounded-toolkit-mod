@@ -779,11 +779,20 @@ void SyncImeOnWindowThread(HWND hWnd) {
             ::ImmAssociateContextEx(hWnd, nullptr, IACE_DEFAULT);
         }
 
+        // 先下发 WM_IME_SETCONTEXT 促发 CUAS 完成默认文档管理器绑定，再主动切回 TSF 焦点
+        ::DefWindowProcW(hWnd, WM_IME_SETCONTEXT, TRUE, useSelfDrawn ? 0 : ISC_SHOWUIALL);
+
         // 3. 主动将 TSF 焦点切到刚由 CUAS 恢复的活跃文档管理器（解决 AssociateFocus(NULL) 后 GetFocus 为空的问题）
         if (g_tsfThreadMgr && detachedUe4Tsf) {
             ITfDocumentMgr* cuasDoc = nullptr;
             ITfDocumentMgr* tmpDoc = nullptr;
-            if (SUCCEEDED(g_tsfThreadMgr->AssociateFocus(hWnd, nullptr, &cuasDoc)) && cuasDoc) {
+            if (SUCCEEDED(g_tsfThreadMgr->AssociateFocus(hWnd, nullptr, &cuasDoc)) && !cuasDoc) {
+                ::ImmAssociateContext(hWnd, nullptr);
+                ::ImmAssociateContextEx(hWnd, nullptr, IACE_DEFAULT);
+                ::DefWindowProcW(hWnd, WM_IME_SETCONTEXT, TRUE, useSelfDrawn ? 0 : ISC_SHOWUIALL);
+                g_tsfThreadMgr->AssociateFocus(hWnd, nullptr, &cuasDoc);
+            }
+            if (cuasDoc) {
                 g_tsfThreadMgr->AssociateFocus(hWnd, cuasDoc, &tmpDoc);
                 if (tmpDoc) tmpDoc->Release();
                 g_tsfThreadMgr->SetFocus(cuasDoc);
@@ -793,7 +802,6 @@ void SyncImeOnWindowThread(HWND hWnd) {
 
         g_imeAttachedOnWndThread = true;
         g_lastAppliedSelfDrawn = useSelfDrawn;
-        ::DefWindowProcW(hWnd, WM_IME_SETCONTEXT, TRUE, useSelfDrawn ? 0 : ISC_SHOWUIALL);
         OverlayLog("IME activated on window thread (ue4ImmDisabled=%d, ue4TsfDetached=%d, selfDrawn=%d, fs=%d)",
                    g_ue4HadImeDisabled ? 1 : 0, detachedUe4Tsf ? 1 : 0, useSelfDrawn ? 1 : 0,
                    g_isExclusiveFullscreen.load() ? 1 : 0);

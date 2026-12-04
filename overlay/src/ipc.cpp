@@ -74,6 +74,8 @@ json SerializeConfigJson(const ModConfig& cfg) {
         {"instantBuildEnabled", cfg.instantBuildEnabled},
         {"freeCraftEnabled", cfg.freeCraftEnabled},
         {"unlockAllRecipes", cfg.unlockAllRecipes},
+        {"teamFreeCraftEnabled", cfg.teamFreeCraftEnabled},
+        {"teamUnlockAllRecipes", cfg.teamUnlockAllRecipes},
         {"keepInventoryOnDeath", cfg.keepInventoryOnDeath},
         {"noDeathDurabilityPenalty", cfg.noDeathDurabilityPenalty},
         {"showMilkMolars", cfg.showMilkMolars},
@@ -254,6 +256,8 @@ bool IpcBridge::LoadConfigLocked() {
         cfg->instantBuildEnabled = j.value("instantBuildEnabled", cfg->instantBuildEnabled);
         cfg->freeCraftEnabled = j.value("freeCraftEnabled", cfg->freeCraftEnabled);
         cfg->unlockAllRecipes = j.value("unlockAllRecipes", cfg->unlockAllRecipes);
+        cfg->teamFreeCraftEnabled = j.value("teamFreeCraftEnabled", cfg->teamFreeCraftEnabled);
+        cfg->teamUnlockAllRecipes = j.value("teamUnlockAllRecipes", cfg->teamUnlockAllRecipes);
         cfg->keepInventoryOnDeath = j.value("keepInventoryOnDeath", cfg->keepInventoryOnDeath);
         cfg->noDeathDurabilityPenalty = j.value("noDeathDurabilityPenalty", cfg->noDeathDurabilityPenalty);
         cfg->showMilkMolars = j.value("showMilkMolars", cfg->showMilkMolars);
@@ -483,6 +487,15 @@ void IpcBridge::PollFilesOnWorker() {
                 rs->baseEnemyDamage = j.value("baseEnemyDamage", 1.0f);
                 rs->liveKeepInventoryOnDeath = j.value("liveKeepInventoryOnDeath", false);
                 rs->liveNoDeathDurabilityPenalty = j.value("liveNoDeathDurabilityPenalty", false);
+                rs->liveFreeCraft = j.value("liveFreeCraft", false);
+                rs->liveUnlockAllRecipes = j.value("liveUnlockAllRecipes", false);
+                rs->hostCraftSynced = j.value("hostCraftSynced", false);
+                rs->hostFreeCraft = j.value("hostFreeCraft", false);
+                rs->hostUnlockAllRecipes = j.value("hostUnlockAllRecipes", false);
+                rs->clientFreeCraftConfirmed = j.value("clientFreeCraftConfirmed", false);
+                rs->clientUnlockAllConfirmed = j.value("clientUnlockAllConfirmed", false);
+                rs->clientFreeCraftPending = j.value("clientFreeCraftPending", false);
+                rs->clientUnlockAllPending = j.value("clientUnlockAllPending", false);
                 rs->uncollectedMilkMolars = j.value("uncollectedMilkMolars", 0);
                 rs->uncollectedMegaMolars = j.value("uncollectedMegaMolars", 0);
                 rs->totalMilkMolars = j.value("totalMilkMolars", 0);
